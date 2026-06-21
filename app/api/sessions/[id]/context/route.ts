@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { resolveSessionPath, buildSessionContext } from "@/lib/session-reader";
+import { getAgentRuntime } from "@/lib/agent-runtime-provider";
 
 export async function GET(
   req: Request,
@@ -11,15 +10,12 @@ export async function GET(
   const leafId = url.searchParams.get("leafId") ?? undefined;
 
   try {
-    const filePath = await resolveSessionPath(id);
-    if (!filePath) {
+    const result = await getAgentRuntime().getSessionContext(id, leafId);
+    if (!result) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
 
-    const sm = SessionManager.open(filePath);
-    const context = buildSessionContext(sm.getEntries() as never, leafId);
-
-    return NextResponse.json({ context });
+    return NextResponse.json(result);
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

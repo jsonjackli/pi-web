@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
 import { listAllSessions } from "@/lib/session-reader";
+import { getBridgeBroker } from "@/lib/bridge/broker-provider";
 
 const IGNORED_NAMES = new Set([
   "node_modules", ".git", ".next", "dist", "build", "__pycache__",
@@ -155,6 +156,39 @@ function isPathAllowed(target: string, allowedRoots: Set<string>): boolean {
     }
   }
   return false;
+}
+
+function findRemoteFileRoute(filePath: string): { workerId: string } | null {
+  const normalized = path.resolve(filePath);
+  for (const worker of getBridgeBroker().diagnostics().workers) {
+    for (const workspace of worker.workspaces ?? []) {
+      if (workspace.enabled === false) continue;
+      const root = path.resolve(workspace.cwd);
+      if (normalized === root || normalized.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) {
+        return { workerId: worker.workerId };
+      }
+    }
+  }
+  return null;
+}
+
+async function handleRemoteFile(filePath: string, type: string): Promise<Response | null> {
+  const route = findRemoteFileRoute(filePath);
+  if (!route) return null;
+  const broker = getBridgeBroker();
+  if (type === "list") {
+    const data = await broker.sendCommand({ workerId: route.workerId, name: "list_files", payload: { path: filePath }, timeoutMs: 10_000 });
+    return NextResponse.json(data);
+  }
+  if (type === "read") {
+    const data = await broker.sendCommand({ workerId: route.workerId, name: "read_file", payload: { path: filePath }, timeoutMs: 10_000 }) as { content?: string; size?: number };
+    return NextResponse.json({ ...data, language: getLanguage(filePath) });
+  }
+  if (type === "meta") {
+    const data = await broker.sendCommand({ workerId: route.workerId, name: "file_meta", payload: { path: filePath }, timeoutMs: 10_000 }) as { size?: number };
+    return NextResponse.json({ ...data, language: getLanguage(filePath), mime: "text/plain", previewKind: documentPreviewKind(filePath) });
+  }
+  return null;
 }
 
 function createFileBodyStream(filePath: string, range?: { start: number; end: number }): ReadableStream<Uint8Array> {
@@ -344,6 +378,8 @@ export async function GET(
 
     const allowedRoots = await getAllowedRoots();
     if (!isPathAllowed(filePath, allowedRoots)) {
+      const remoteResponse = await handleRemoteFile(filePath, type);
+      if (remoteResponse) return remoteResponse;
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 

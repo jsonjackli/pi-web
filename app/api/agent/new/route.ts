@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { existsSync } from "fs";
-import { startRpcSession } from "@/lib/rpc-manager";
+import { getAgentRuntime } from "@/lib/agent-runtime-provider";
+import { getBridgeBroker } from "@/lib/bridge/broker-provider";
+import { enforceModelPolicy } from "@/lib/model-policy";
 
 // POST /api/agent/new  body: { cwd: string; type: string; message: string; ... }
 // Spawns a brand-new pi session and immediately sends the first command.
@@ -13,15 +15,26 @@ export async function POST(req: Request) {
     if (!cwd || typeof cwd !== "string") {
       return NextResponse.json({ error: "cwd is required" }, { status: 400 });
     }
-    if (!existsSync(cwd)) {
+    const remoteWorkspace = findRemoteWorkspace(cwd);
+    if (!existsSync(cwd) && !remoteWorkspace) {
       return NextResponse.json({ error: `Directory does not exist: ${cwd}` }, { status: 400 });
     }
 
-    // Use a one-time key so startRpcSession's lock doesn't conflict with real session ids
+    // Use a one-time key so the runtime start lock doesn't conflict with real session ids
     const { provider, modelId, toolNames, thinkingLevel, ...promptCommand } = command as { provider?: string; modelId?: string; toolNames?: string[]; thinkingLevel?: string; [key: string]: unknown };
+    const effectiveModel = enforceModelPolicy(provider && modelId ? { provider, modelId } : null);
 
     const tempKey = `__new__${Date.now()}`;
-    const { session, realSessionId } = await startRpcSession(tempKey, "", cwd, toolNames);
+    const runtime = getAgentRuntime();
+    const { session, realSessionId } = await runtime.startSession({
+      sessionId: tempKey,
+      sessionFile: "",
+      cwd,
+      workerId: remoteWorkspace?.workerId,
+      workspaceId: remoteWorkspace?.workspaceId,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      toolNames,
+    });
 
     // Keep the files-route allowed-roots cache (see app/api/files/[...path]/route.ts)
     // in sync so the new cwd is immediately readable via /api/files. Without this,
@@ -29,8 +42,8 @@ export async function POST(req: Request) {
     globalThis.__piAllowedRootsCache?.roots.add(cwd);
 
     // Apply pre-selected model before sending the prompt
-    if (provider && modelId) {
-      await session.send({ type: "set_model", provider, modelId });
+    if (effectiveModel) {
+      await session.send({ type: "set_model", provider: effectiveModel.provider, modelId: effectiveModel.modelId });
     }
 
     // Apply pre-selected thinking level before sending the prompt
@@ -44,4 +57,15 @@ export async function POST(req: Request) {
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
+}
+
+function findRemoteWorkspace(cwd: string): { workerId: string; workspaceId: string } | null {
+  const workers = getBridgeBroker().diagnostics().workers;
+  for (const worker of workers) {
+    for (const workspace of worker.workspaces ?? []) {
+      if (workspace.enabled === false) continue;
+      if (workspace.cwd === cwd) return { workerId: worker.workerId, workspaceId: workspace.workspaceId };
+    }
+  }
+  return null;
 }

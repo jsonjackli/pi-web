@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { listAllSessions } from "@/lib/session-reader";
+import { getAgentRuntime } from "@/lib/agent-runtime-provider";
 
 export async function GET() {
   try {
-    const sessions = await listAllSessions();
+    const sessions = await getAgentRuntime().listSessions();
     return NextResponse.json({ sessions });
   } catch (error) {
     return NextResponse.json(

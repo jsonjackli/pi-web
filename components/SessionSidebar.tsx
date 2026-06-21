@@ -19,6 +19,15 @@ interface Props {
   onAtMention?: (relativePath: string) => void;
 }
 
+interface WorkerInfo {
+  workerId: string;
+  workerName?: string;
+  platform: string;
+  cwd?: string;
+  workspaces?: Array<{ workspaceId: string; name?: string; cwd: string; enabled?: boolean }>;
+  lastSeenAt: number;
+}
+
 function formatRelativeTime(dateStr: string): string {
   const date = new Date(dateStr);
   const now = new Date();
@@ -198,6 +207,7 @@ function PiAgentTitle() {
 
 export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSession, initialSessionId, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onOpenFile, explorerRefreshKey, onAtMention }: Props) {
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
+  const [workers, setWorkers] = useState<WorkerInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedCwd, setSelectedCwd] = useState<string | null>(null);
@@ -236,12 +246,29 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     }
   }, []);
 
+  const loadWorkers = useCallback(async () => {
+    try {
+      const res = await fetch("/api/workers");
+      if (!res.ok) return;
+      const data = await res.json() as { workers?: WorkerInfo[] };
+      setWorkers(data.workers ?? []);
+    } catch {
+      // Worker discovery is a convenience for remote mode; keep sessions usable if it fails.
+    }
+  }, []);
+
   const initialLoadDone = useRef(false);
   useEffect(() => {
     const isFirst = !initialLoadDone.current;
     initialLoadDone.current = true;
     loadSessions(isFirst);
-  }, [loadSessions, refreshKey]);
+    loadWorkers();
+  }, [loadSessions, loadWorkers, refreshKey]);
+
+  useEffect(() => {
+    const timer = setInterval(loadWorkers, 5000);
+    return () => clearInterval(timer);
+  }, [loadWorkers]);
 
   useEffect(() => {
     if (explorerRefreshKey !== undefined) setExplorerKey((k) => k + 1);
@@ -261,8 +288,6 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
 
   // Auto-select cwd and restore session from URL on first load
   useEffect(() => {
-    if (allSessions.length === 0) return;
-
     if (selectedCwd === null) {
       // If restoring a session, set cwd to match that session
       if (initialSessionId && !restoredRef.current) {
@@ -278,8 +303,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       }
       const cwds = getRecentCwds(allSessions);
       if (cwds.length > 0) setSelectedCwd(cwds[0]);
+      else {
+        const workerCwd = workers.find((worker) => worker.cwd)?.cwd;
+        if (workerCwd) setSelectedCwd(workerCwd);
+      }
     }
-  }, [allSessions, selectedCwd, initialSessionId, onSelectSession, onInitialRestoreDone]);
+  }, [allSessions, workers, selectedCwd, initialSessionId, onSelectSession, onInitialRestoreDone]);
 
   const commitCustomPath = useCallback(async () => {
     const path = customPathValue.trim();
@@ -350,6 +379,21 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
   }, [selectedCwd, onNewSession]);
 
   const recentCwds = getRecentCwds(allSessions);
+  const workerWorkspaces = workers.flatMap((worker) => {
+    const workspaces = worker.workspaces?.length
+      ? worker.workspaces
+      : worker.cwd ? [{ workspaceId: "default", name: "Default", cwd: worker.cwd, enabled: true }] : [];
+    return workspaces
+      .filter((workspace) => workspace.enabled !== false)
+      .map((workspace) => ({ ...workspace, worker }));
+  }).filter((workspace, index, list) => list.findIndex((item) => item.cwd === workspace.cwd) === index);
+  const workerByCwd = new Map(workerWorkspaces.map((workspace) => [workspace.cwd, workspace]));
+  const effectiveCwd = selectedCwdProp ?? selectedCwd;
+  const cwdOptions = [
+    ...workerWorkspaces.map((workspace) => workspace.cwd),
+    ...recentCwds.filter((cwd) => !workerByCwd.has(cwd)),
+  ];
+  const selectedWorker = effectiveCwd ? workerByCwd.get(effectiveCwd) : undefined;
   const filteredSessions = selectedCwd
     ? allSessions.filter((s) => s.cwd === selectedCwd)
     : allSessions;
@@ -500,7 +544,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                 overflow: "hidden",
               }}
             >
-              {recentCwds.map((cwd) => (
+              {cwdOptions.map((cwd) => {
+                const workspace = workerByCwd.get(cwd);
+                return (
                 <button
                   key={cwd}
                   onClick={() => {
@@ -528,7 +574,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
                   }}
-                  title={cwd}
+                  title={workspace ? `${workspace.worker.workerName || workspace.worker.workerId} / ${workspace.name || workspace.workspaceId} - ${cwd}` : cwd}
                 >
                   {cwd === selectedCwd && (
                     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
@@ -536,9 +582,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                     </svg>
                   )}
                   {cwd !== selectedCwd && <span style={{ width: 10, flexShrink: 0 }} />}
-                  <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenCwd(cwd, homeDir)}</span>
+                  <span style={{ flex: 1, display: "flex", flexDirection: "column", gap: 2, overflow: "hidden" }}>
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenCwd(cwd, homeDir)}</span>
+                    {workspace && (
+                      <span style={{ display: "flex", alignItems: "center", gap: 5, fontFamily: "inherit", fontSize: 10, color: "#22c55e", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#22c55e", flexShrink: 0 }} />
+                        {workspace.worker.workerName || workspace.worker.workerId} / {workspace.name || workspace.workspaceId}
+                      </span>
+                    )}
+                  </span>
                 </button>
-              ))}
+                );
+              })}
 
               {/* Default cwd shortcut */}
               {!customPathOpen && (
@@ -552,7 +607,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                     padding: "8px 10px",
                     background: "none",
                     border: "none",
-                    borderTop: recentCwds.length > 0 ? "1px solid var(--border)" : "none",
+                    borderTop: cwdOptions.length > 0 ? "1px solid var(--border)" : "none",
                     color: "var(--text-muted)",
                     cursor: "pointer",
                     textAlign: "left",
@@ -596,7 +651,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
                   <span>Custom path…</span>
                 </button>
               ) : (
-                <div style={{ padding: "6px 8px", borderTop: recentCwds.length > 0 ? "none" : undefined }}>
+                <div style={{ padding: "6px 8px", borderTop: cwdOptions.length > 0 ? "none" : undefined }}>
                   <input
                     ref={customPathInputRef}
                     value={customPathValue}
@@ -683,6 +738,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       </div>
 
       {/* Session list */}
+      {selectedWorker && (
+        <div style={{ padding: "7px 10px", borderBottom: "1px solid var(--border)", background: "rgba(34,197,94,0.08)", color: "var(--text-muted)", fontSize: 11, lineHeight: 1.4 }}>
+          <span style={{ color: "#16a34a", fontWeight: 700 }}>Worker online</span>
+          <span> · {selectedWorker.worker.workerName || selectedWorker.worker.workerId} / {selectedWorker.name || selectedWorker.workspaceId}</span>
+        </div>
+      )}
       <div style={{ flex: explorerOpen && (selectedCwdProp || selectedCwd) ? "1 1 0" : "1 1 auto", overflowY: "auto", padding: "0", minHeight: 80 }}>
         {loading && (
           <div style={{ padding: "16px 14px", color: "var(--text-muted)", fontSize: 12 }}>

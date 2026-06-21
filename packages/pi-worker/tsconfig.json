@@ -1,0 +1,26 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "allowJs": false,
+    "declaration": false,
+    "incremental": false,
+    "isolatedModules": false,
+    "lib": ["ES2022", "DOM"],
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "../..",
+    "sourceMap": false,
+    "target": "ES2022"
+  },
+  "include": [
+    "src/**/*.ts",
+    "../../lib/**/*.ts"
+  ],
+  "exclude": [
+    "../../node_modules",
+    "../../app",
+    "../../components"
+  ]
+}

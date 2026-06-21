@@ -1,5 +1,5 @@
-import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
-import { cacheSessionPath } from "./session-reader";
+import { cacheSessionPath, getAgentDir } from "./session-reader";
+import { loadPiCodingAgent } from "./pi-coding-agent-loader";
 import type { AgentSessionLike, ToolInfo } from "./pi-types";
 
 // ============================================================================
@@ -122,6 +122,7 @@ export class AgentSessionWrapper {
         if (!entry) throw new Error("Invalid entry ID for forking");
 
         const sessionDir = sessionManager.getSessionDir();
+        const { SessionManager } = await loadPiCodingAgent();
         let newSessionFile: string;
 
         if (!entry.parentId) {
@@ -163,7 +164,7 @@ export class AgentSessionWrapper {
       case "compact": {
         // pi's compact() does not guard against empty messagesToSummarize — use findCutPoint
         // to pre-check and throw a clean error instead of generating a useless empty summary.
-        const { findCutPoint, DEFAULT_COMPACTION_SETTINGS } = await import("@earendil-works/pi-coding-agent");
+        const { findCutPoint, DEFAULT_COMPACTION_SETTINGS } = await loadPiCodingAgent();
         const pathEntries = this.inner.sessionManager.getBranch() as Array<{ type: string }>;
         const settings = { ...DEFAULT_COMPACTION_SETTINGS, ...this.inner.settingsManager.getCompactionSettings() };
         let prevCompactionIndex = -1;
@@ -286,8 +287,8 @@ export async function startRpcSession(
   if (inflight) return inflight;
 
   const starting = (async () => {
-    const { SessionManager, getAgentDir } = await import("@earendil-works/pi-coding-agent");
-    const agentDir = getAgentDir();
+    const { SessionManager, createAgentSession } = await loadPiCodingAgent();
+    const agentDir = await getAgentDir();
 
     const sessionManager = sessionFile
       ? SessionManager.open(sessionFile, undefined)

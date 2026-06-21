@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
-import { resolveSessionPath } from "@/lib/session-reader";
-import { startRpcSession, getRpcSession } from "@/lib/rpc-manager";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { getAgentRuntime } from "@/lib/agent-runtime-provider";
+import { enforceModelPolicy } from "@/lib/model-policy";
 
 // POST /api/agent/[id] - Send a command to an existing session
 export async function POST(
@@ -11,27 +10,23 @@ export async function POST(
   const { id } = await params;
 
   try {
-    const body = await req.json() as { type: string; [key: string]: unknown };
-
-    // Fast path: already-running session
-    const existing = getRpcSession(id);
-    if (existing?.isAlive()) {
-      const result = await existing.send(body);
-      return NextResponse.json({ success: true, data: result });
-    }
-
-    const filePath = await resolveSessionPath(id);
-    if (!filePath) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
-    }
-
-    const cwd = SessionManager.open(filePath).getHeader()?.cwd ?? process.cwd();
-
-    const { session } = await startRpcSession(id, filePath, cwd);
-    const result = await session.send(body);
+    const body = await req.json() as { type: string; provider?: string; modelId?: string; [key: string]: unknown };
+    const command = body.type === "set_model"
+      ? {
+          ...body,
+          ...(() => {
+            const model = enforceModelPolicy(body.provider && body.modelId ? { provider: body.provider, modelId: body.modelId } : null);
+            return model ? { provider: model.provider, modelId: model.modelId } : {};
+          })(),
+        }
+      : body;
+    const result = await getAgentRuntime().sendCommand(id, command);
 
     return NextResponse.json({ success: true, data: result });
   } catch (error) {
+    if ((error as Error & { status?: number }).status === 404) {
+      return NextResponse.json({ error: "Session not found" }, { status: 404 });
+    }
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }
@@ -44,13 +39,7 @@ export async function GET(
   const { id } = await params;
 
   try {
-    const session = getRpcSession(id);
-    if (!session || !session.isAlive()) {
-      return NextResponse.json({ running: false });
-    }
-
-    const state = await session.send({ type: "get_state" });
-    return NextResponse.json({ running: true, state });
+    return NextResponse.json(await getAgentRuntime().getState(id));
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

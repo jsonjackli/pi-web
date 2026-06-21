@@ -1,5 +1,6 @@
 import { AuthStorage, ModelRegistry, SettingsManager, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { getCompanyModelPolicy } from "@/lib/model-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -35,5 +36,22 @@ export async function GET() {
     }
   } catch { /* return empty */ }
 
-  return Response.json({ models: Object.fromEntries(nameMap), modelList, defaultModel, thinkingLevels, thinkingLevelMaps });
+  const policy = getCompanyModelPolicy(defaultModel);
+  if (policy.enforced && policy.defaultModel) {
+    defaultModel = policy.defaultModel;
+    modelList = modelList.filter((model) => model.provider === policy.defaultModel?.provider && model.id === policy.defaultModel?.modelId);
+    const key = `${policy.defaultModel.provider}:${policy.defaultModel.modelId}`;
+    const forcedName = nameMap.get(key) ?? policy.defaultModel.modelId;
+    nameMap.clear();
+    nameMap.set(key, forcedName);
+  }
+
+  return Response.json({
+    models: Object.fromEntries(nameMap),
+    modelList,
+    defaultModel,
+    thinkingLevels,
+    thinkingLevelMaps,
+    modelPolicy: policy,
+  });
 }

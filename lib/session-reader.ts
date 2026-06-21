@@ -1,15 +1,19 @@
-import { SessionManager, buildSessionContext as piBuildSessionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry, SessionInfo, SessionContext, SessionTreeNode, AssistantMessage } from "./types";
 import type { SessionEntry as PiSessionEntry, SessionInfo as PiSessionInfo } from "@earendil-works/pi-coding-agent";
 import { normalizeToolCalls } from "./normalize";
+import { loadPiCodingAgent } from "./pi-coding-agent-loader";
 
-export { getAgentDir };
+export async function getAgentDir(): Promise<string> {
+  const { getAgentDir: getPiAgentDir } = await loadPiCodingAgent();
+  return getPiAgentDir();
+}
 
-export function getSessionsDir(): string {
-  return `${getAgentDir()}/sessions`;
+export async function getSessionsDir(): Promise<string> {
+  return `${await getAgentDir()}/sessions`;
 }
 
 export async function listAllSessions(): Promise<SessionInfo[]> {
+  const { SessionManager } = await loadPiCodingAgent();
   const piSessions: PiSessionInfo[] = await SessionManager.listAll();
   const pathToId = new Map<string, string>();
   for (const s of piSessions) pathToId.set(s.path, s.id);
@@ -62,7 +66,8 @@ export function invalidateSessionPathCache(sessionId: string): void {
   getPathCache().delete(sessionId);
 }
 
-export function getSessionEntries(filePath: string): SessionEntry[] {
+export async function getSessionEntries(filePath: string): Promise<SessionEntry[]> {
+  const { SessionManager } = await loadPiCodingAgent();
   const entries = SessionManager.open(filePath).getEntries();
   return entries as unknown as SessionEntry[];
 }
@@ -103,7 +108,8 @@ export function buildTree(entries: SessionEntry[]): SessionTreeNode[] {
   return roots;
 }
 
-export function buildSessionContext(entries: SessionEntry[], leafId?: string | null): SessionContext {
+export async function buildSessionContext(entries: SessionEntry[], leafId?: string | null): Promise<SessionContext> {
+  const { buildSessionContext: piBuildSessionContext } = await loadPiCodingAgent();
   const byId = new Map<string, SessionEntry>();
   for (const e of entries) byId.set(e.id, e);
 
@@ -187,6 +193,4 @@ export function getLeafId(entries: SessionEntry[]): string | null {
   if (entries.length === 0) return null;
   return entries[entries.length - 1].id;
 }
-
-
 

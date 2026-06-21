@@ -1,6 +1,4 @@
-import { resolveSessionPath } from "@/lib/session-reader";
-import { getRpcSession, startRpcSession } from "@/lib/rpc-manager";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { getAgentRuntime } from "@/lib/agent-runtime-provider";
 
 export const dynamic = "force-dynamic";
 
@@ -11,19 +9,15 @@ export async function GET(
 ) {
   const { id } = await params;
 
-  // Fast path: already-running session
-  let session = getRpcSession(id);
-  if (!session || !session.isAlive()) {
-    const filePath = await resolveSessionPath(id);
-    if (!filePath) {
-      return new Response("Session not found", { status: 404 });
-    }
-    const cwd = SessionManager.open(filePath).getHeader()?.cwd ?? process.cwd();
-    try {
-      ({ session } = await startRpcSession(id, filePath, cwd));
-    } catch (error) {
-      return new Response(`Failed to start agent: ${error}`, { status: 500 });
-    }
+  const runtime = getAgentRuntime();
+  let session;
+  try {
+    session = await runtime.ensureSession(id);
+  } catch (error) {
+    return new Response(`Failed to start agent: ${error}`, { status: 500 });
+  }
+  if (!session) {
+    return new Response("Session not found", { status: 404 });
   }
 
   const stream = new ReadableStream({
