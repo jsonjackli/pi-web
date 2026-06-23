@@ -18,7 +18,8 @@ export type BridgeRequestName =
   | "read_file"
   | "file_meta"
   | "delete_session"
-  | "rename_session";
+  | "rename_session"
+  | "sync_models_config";
 
 export interface BridgeEnvelopeBase {
   protocolVersion: number;

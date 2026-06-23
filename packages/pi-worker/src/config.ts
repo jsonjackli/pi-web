@@ -14,6 +14,7 @@ export interface PiWorkerConfig {
   reconnect: boolean;
   allowedRoots: string[];
   denyPaths: string[];
+  debug: boolean;
 }
 
 export function parseWorkerArgs(argv: string[]): PiWorkerConfig {
@@ -51,6 +52,7 @@ export function parseWorkerArgs(argv: string[]): PiWorkerConfig {
     reconnect: args.get("no-reconnect") !== "true",
     allowedRoots: splitList(args.get("allowed-roots") ?? process.env.PI_WORKER_ALLOWED_ROOTS),
     denyPaths: splitList(args.get("deny-paths") ?? process.env.PI_WORKER_DENY_PATHS),
+    debug: parseBoolean(args.get("debug") ?? process.env.PI_WORKER_DEBUG),
   };
 }
 
@@ -88,4 +90,8 @@ function expandHome(value: string | undefined): string | undefined {
 
 function splitList(value: string | undefined): string[] {
   return value?.split(",").map((item) => item.trim()).filter(Boolean) ?? [];
+}
+
+function parseBoolean(value: string | undefined): boolean {
+  return value === "1" || value === "true" || value === "yes" || value === "on";
 }

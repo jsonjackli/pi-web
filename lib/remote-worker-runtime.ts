@@ -191,7 +191,7 @@ export class RemoteWorkerRuntime implements AgentRuntime {
   }
 
   private selectWorker(input?: StartSessionInput) {
-    const workers = this.broker.workers.list()
+    const workers = this.broker.onlineWorkers()
       .sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.connectedAt - a.connectedAt)[0];
     if (!workers) throw new Error("No local worker is online");
 
@@ -206,7 +206,7 @@ export class RemoteWorkerRuntime implements AgentRuntime {
     }
 
     if (input?.cwd) {
-      for (const worker of this.broker.workers.list().sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.connectedAt - a.connectedAt)) {
+      for (const worker of this.broker.onlineWorkers().sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.connectedAt - a.connectedAt)) {
         const workspace = worker.workspaces.find((item) => item.cwd === input.cwd && item.enabled !== false);
         if (workspace) return { worker, workspaceId: workspace.workspaceId };
       }
@@ -216,7 +216,7 @@ export class RemoteWorkerRuntime implements AgentRuntime {
   }
 
   workerCount(): number {
-    return this.broker.workers.list().length;
+    return this.broker.onlineWorkers().length;
   }
 }
 

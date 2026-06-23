@@ -39,6 +39,7 @@ export class LocalWorkerCommandHandlers {
     private readonly onAgentEvent: (input: { workerId: string; sessionId: string; event: RuntimeAgentEvent }) => void,
     private readonly requestApproval: (request: BridgeApprovalRequest) => Promise<boolean>,
     private readonly policy: WorkerPolicy = createWorkerPolicy(),
+    private readonly syncModelsConfig: () => Promise<unknown> = async () => ({ ok: true, skipped: true }),
   ) {}
 
   async handle(request: BridgeCommandRequest): Promise<HandlerResult> {
@@ -197,6 +198,10 @@ export class LocalWorkerCommandHandlers {
       const { SessionManager } = await loadPiCodingAgent();
       SessionManager.open(filePath).appendSessionInfo(name.trim());
       return { ok: true };
+    },
+
+    sync_models_config: async () => {
+      return this.syncModelsConfig();
     },
   };
 

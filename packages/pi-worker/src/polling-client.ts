@@ -5,7 +5,7 @@ import { LocalWorkerCommandHandlers } from "./local-command-handlers";
 import { createWorkerPolicy } from "./policy";
 import { mkdirSync, writeFileSync } from "fs";
 import { dirname } from "path";
-import { installCompanyModelProxy } from "./company-model-proxy";
+import { syncManagedModelProxyConfig } from "./company-model-proxy";
 
 interface PollResponse {
   messages?: string[];
@@ -45,6 +45,7 @@ export class PiWorkerPollingClient {
         workspaces: config.workspaces,
         denyPaths: config.denyPaths,
       }),
+      () => syncManagedModelProxyConfig(this.serverUrl, this.config.token),
     );
   }
 
@@ -103,6 +104,12 @@ export class PiWorkerPollingClient {
     if (response.error) throw new Error(response.error);
     if (!response.workerId) throw new Error("Bridge did not return a worker id");
     this.workerId = response.workerId;
+    this.debug("connected", {
+      workerId: this.workerId,
+      serverUrl: this.serverUrl,
+      cwd: this.config.cwd,
+      workspaces: this.config.workspaces,
+    });
     for (const raw of response.messages ?? []) {
       await this.handleRawMessage(raw);
     }
@@ -132,13 +139,17 @@ export class PiWorkerPollingClient {
     switch (message.type) {
       case "worker_ready":
         this.workerId = message.workerId;
+        this.debug("worker_ready", {
+          workerId: message.workerId,
+          receivedWorkerSecret: Boolean(message.workerSecret),
+        });
         if (message.workerSecret) {
           this.config.token = message.workerSecret;
           if (this.config.secretFile) {
             mkdirSync(dirname(this.config.secretFile), { recursive: true });
             writeFileSync(this.config.secretFile, message.workerSecret, "utf8");
           }
-          await installCompanyModelProxy(this.serverUrl, message.workerSecret).catch((error) => {
+          await syncManagedModelProxyConfig(this.serverUrl, message.workerSecret).catch((error) => {
             console.error(error instanceof Error ? error.message : String(error));
           });
         }
@@ -162,8 +173,23 @@ export class PiWorkerPollingClient {
   }
 
   private async handleCommand(request: BridgeCommandRequest): Promise<void> {
+    const startedAt = Date.now();
+    this.debug("command_request", {
+      requestId: request.requestId,
+      sessionId: request.sessionId,
+      name: request.name,
+      payload: summarizeValue(request.payload),
+    });
     try {
       const data = await this.handlers.handle(request);
+      this.debug("command_response", {
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        name: request.name,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+        data: summarizeValue(data),
+      });
       await this.send({
         type: "command_response",
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -172,6 +198,14 @@ export class PiWorkerPollingClient {
         data,
       } satisfies BridgeCommandResponse);
     } catch (error) {
+      this.debug("command_response", {
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        name: request.name,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        error: error instanceof Error ? error.message : String(error),
+      });
       await this.send({
         type: "command_response",
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -183,6 +217,11 @@ export class PiWorkerPollingClient {
   }
 
   private async sendAgentEvent(workerId: string, sessionId: string, event: RuntimeAgentEvent): Promise<void> {
+    this.debug("agent_event", {
+      workerId,
+      sessionId,
+      event: summarizeAgentEvent(event),
+    });
     const message = {
       type: "agent_event",
       protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -289,6 +328,11 @@ export class PiWorkerPollingClient {
     if (response.error) throw new Error(response.error);
   }
 
+  private debug(label: string, details: unknown): void {
+    if (!this.config.debug) return;
+    console.error(`[worker-debug] ${label} ${safeJson(details)}`);
+  }
+
   private async postJson<T>(path: string, body: unknown): Promise<T> {
     const response = await fetch(`${this.serverUrl}${path}`, {
       method: "POST",
@@ -304,4 +348,42 @@ export class PiWorkerPollingClient {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function summarizeAgentEvent(event: RuntimeAgentEvent): unknown {
+  return {
+    type: event.type,
+    keys: Object.keys(event),
+    messageId: typeof event.messageId === "string" ? event.messageId : undefined,
+    role: typeof event.role === "string" ? event.role : undefined,
+  };
+}
+
+function summarizeValue(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") return value.length > 200 ? `${value.slice(0, 200)}...` : value;
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return { type: "array", length: value.length };
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return {
+      type: "object",
+      keys: Object.keys(record),
+      sessionId: typeof record.sessionId === "string" ? record.sessionId : undefined,
+      cwd: typeof record.cwd === "string" ? record.cwd : undefined,
+      workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : undefined,
+      commandType: typeof (record.command as { type?: unknown } | undefined)?.type === "string"
+        ? (record.command as { type: string }).type
+        : undefined,
+    };
+  }
+  return typeof value;
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
 }

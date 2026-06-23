@@ -9,6 +9,7 @@ import { getArg } from "./runtime-common.mjs";
 
 const host = getArg("host", "127.0.0.1");
 const port = Number(getArg("port", "30246"));
+const debugWorker = getArg("debug", process.env.PI_WORKER_DEBUG ?? "false") === "true";
 const configPath = process.env.PI_MACOS_RUNTIME_CONFIG ?? join(homedir(), ".pi-web-macos-runtime.env");
 const defaultSecretFile = join(homedir(), ".pi-worker-secret");
 
@@ -71,14 +72,15 @@ async function startWorker(req, res) {
   const name = stringValue(body.name) || hostnameFallback();
   const secretFile = expandHome(stringValue(body.secretFile) || defaultSecretFile);
   const workspaces = parseWorkspaces(body.workspaces, cwd);
-  const noBuild = body.noBuild !== false;
+  const noBuild = body.noBuild === true || body.noBuild === "true";
+  const debug = body.debug === true || body.debug === "true" || debugWorker;
 
   writeRuntimeConfig({ serverUrl, cwd, name, workspaces });
   logs.length = 0;
   appendLog(`Starting runtime ${name} for ${serverUrl}`);
   appendLog(`Workspaces: ${workspaces.map((workspace) => `${workspace.name || workspace.workspaceId}:${workspace.cwd}`).join(", ")}`);
 
-  const args = runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, workspaces });
+  const args = runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, debug, workspaces });
   workerProc = spawn(args.command, args.args, {
     cwd: process.cwd(),
     stdio: ["ignore", "pipe", "pipe"],
@@ -98,11 +100,12 @@ function stopWorker(res) {
   sendJson(res, { ok: true, status: getStatus() });
 }
 
-function runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, workspaces }) {
+function runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, debug, workspaces }) {
   const args = ["--server", serverUrl, "--cwd", cwd, "--name", name, "--secret-file", secretFile];
   if (workspaces?.length) args.push("--workspaces", JSON.stringify(workspaces));
   if (token) args.push("--token", token);
   if (noBuild) args.push("--no-build", "true");
+  if (debug) args.push("--debug", "true");
   if (existsSync(join(process.cwd(), "pi-worker-runtime.sh"))) {
     return { command: "./pi-worker-runtime.sh", args };
   }
@@ -132,14 +135,17 @@ function readRuntimeConfig() {
     workspaces: [],
     name: hostnameFallback(),
     secretFile: defaultSecretFile,
-    noBuild: true,
+    noBuild: false,
+    debug: debugWorker,
   };
   if (!existsSync(configPath)) return config;
-  const content = readFileSync(configPath, "utf8");
-  for (const line of content.split(/\r?\n/)) {
-    const [key, ...rest] = line.split("=");
-    const raw = rest.join("=");
-    if (!key || !raw) continue;
+  const content = readFileSync(configPath);
+  for (const line of splitLines(content)) {
+    const separator = line.indexOf(61);
+    if (separator <= 0) continue;
+    const key = line.subarray(0, separator).toString("utf8");
+    const raw = line.subarray(separator + 1);
+    if (!key || !raw.length) continue;
     const value = unquoteEnvValue(raw);
     if (key === "PI_WORKER_SERVER") config.serverUrl = value;
     if (key === "PI_WORKER_CWD") config.cwd = value;
@@ -152,6 +158,10 @@ function readRuntimeConfig() {
     }
     if (key === "PI_WORKER_NAME") config.name = value;
   }
+  config.cwd = sanitizePathValue(config.cwd, process.cwd());
+  config.workspaces = config.workspaces
+    .map((workspace) => ({ ...workspace, cwd: sanitizePathValue(workspace.cwd, config.cwd) }))
+    .filter((workspace) => workspace.cwd);
   if (!config.workspaces.length && config.cwd) {
     config.workspaces = [{ workspaceId: "default", name: "Default", cwd: config.cwd, enabled: true }];
   }
@@ -377,11 +387,62 @@ function quoteEnvValue(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
-function unquoteEnvValue(value) {
-  if (value.startsWith("'") && value.endsWith("'")) {
-    return value.slice(1, -1).replace(/'\\''/g, "'");
+function splitLines(buffer) {
+  const lines = [];
+  let start = 0;
+  for (let index = 0; index < buffer.length; index++) {
+    if (buffer[index] !== 10) continue;
+    const end = index > start && buffer[index - 1] === 13 ? index - 1 : index;
+    lines.push(buffer.subarray(start, end));
+    start = index + 1;
   }
-  return value.replace(/\\ /g, " ");
+  if (start < buffer.length) lines.push(buffer.subarray(start));
+  return lines;
+}
+
+function unquoteEnvValue(value) {
+  if (value[0] === 36 && value[1] === 39 && value[value.length - 1] === 39) {
+    return decodeAnsiCString(value.subarray(2, -1));
+  }
+  if (value[0] === 39 && value[value.length - 1] === 39) {
+    return value.subarray(1, -1).toString("utf8").replace(/'\\''/g, "'");
+  }
+  return value.toString("utf8").replace(/\\ /g, " ");
+}
+
+function decodeAnsiCString(value) {
+  const bytes = [];
+  for (let index = 0; index < value.length; index++) {
+    if (value[index] !== 92) {
+      bytes.push(value[index]);
+      continue;
+    }
+
+    const first = value[index + 1];
+    if (first >= 48 && first <= 55) {
+      let octal = "";
+      for (let offset = 1; offset <= 3; offset++) {
+        const next = value[index + offset];
+        if (next < 48 || next > 55) break;
+        octal += String.fromCharCode(next);
+      }
+      bytes.push(Number.parseInt(octal, 8));
+      index += octal.length;
+      continue;
+    }
+
+    index++;
+    if (first === 110) bytes.push(10);
+    else if (first === 114) bytes.push(13);
+    else if (first === 116) bytes.push(9);
+    else if (first !== undefined) bytes.push(first);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function sanitizePathValue(value, fallback) {
+  if (!value || value.includes("\uFFFD")) return fallback;
+  return value;
 }
 
 function hostnameFallback() {

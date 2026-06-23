@@ -32,7 +32,7 @@ class BridgeWorkerAuthStore {
   validate(token: string): WorkerTokenValidation {
     const tokenHash = hashSecret(token);
     const secretRecord = this.workerSecrets.get(tokenHash);
-    if (secretRecord) return { ok: true };
+    if (secretRecord) return { ok: true, workerSecret: secretRecord.secret };
 
     const expiresAt = this.pairingTokens.get(token);
     if (!expiresAt) return { ok: false };

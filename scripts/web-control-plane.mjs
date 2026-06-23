@@ -8,7 +8,7 @@ const host = getArg("host", process.env.PI_HOST ?? "127.0.0.1");
 const publicUrl = getArg("public-url", process.env.PI_WORKER_PUBLIC_BRIDGE_URL ?? `http://${host}:${port}`);
 const nextBin = join(process.cwd(), "node_modules", "next", "dist", "bin", "next");
 
-const server = spawnManaged("web", process.execPath, [nextBin, "dev", "-p", String(port), "-H", host], {
+const server = spawnManaged("web", process.execPath, [nextBin, "dev", "--webpack", "-p", String(port), "-H", host], {
   env: {
     PI_RUNTIME_MODE: "remote",
     PI_WORKER_PUBLIC_BRIDGE_URL: publicUrl,

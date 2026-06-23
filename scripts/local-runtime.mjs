@@ -7,7 +7,7 @@ const port = Number(getArg("port", process.env.PI_LOCAL_PORT ?? 30145));
 const host = getArg("host", process.env.PI_HOST ?? "127.0.0.1");
 const nextBin = join(process.cwd(), "node_modules", "next", "dist", "bin", "next");
 
-const server = spawnManaged("local", process.execPath, [nextBin, "dev", "-p", String(port), "-H", host], {
+const server = spawnManaged("local", process.execPath, [nextBin, "dev", "--webpack", "-p", String(port), "-H", host], {
   env: { PI_RUNTIME_MODE: "local" },
 });
 

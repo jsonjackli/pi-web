@@ -328,6 +328,7 @@ function AssistantMessageView({
     .filter((b): b is TextContent => b.type === "text")
     .map((b) => b.text)
     .join("\n");
+  const errorMessage = message.errorMessage || (message.stopReason === "error" ? "Assistant generation failed." : "");
 
   const copyContent = () => {
     copyText(textContent).then(() => {
@@ -445,6 +446,22 @@ function AssistantMessageView({
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {errorMessage && !isStreaming && (
+          <div
+            style={{
+              border: "1px solid rgba(248,113,113,0.45)",
+              background: "rgba(248,113,113,0.06)",
+              color: "#dc2626",
+              borderRadius: 7,
+              padding: "8px 10px",
+              fontSize: 13,
+              lineHeight: 1.5,
+              wordBreak: "break-word",
+            }}
+          >
+            {errorMessage}
+          </div>
+        )}
         {blocks.map((block, i) => (
           <BlockView key={i} block={block} toolResults={toolResults} isStreaming={isStreaming} streamingDuration={streamingDurations.get(i) ?? (block.type === "thinking" ? thinkingDurationFromFile : undefined)} toolCallDurations={toolCallDurations} />
         ))}

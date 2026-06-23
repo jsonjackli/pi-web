@@ -105,7 +105,8 @@ detect_lan_ip() {
 }
 
 quote_env_value() {
-  printf "%q" "$1"
+  local value="${1//\'/\'\\\'\'}"
+  printf "'%s'" "$value"
 }
 
 prompt_value() {

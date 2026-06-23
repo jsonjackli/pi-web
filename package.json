@@ -19,7 +19,7 @@
     "package.json"
   ],
   "scripts": {
-    "dev": "next dev -p 30141",
+    "dev": "next dev --webpack -p 30141",
     "pi:local": "node scripts/local-runtime.mjs",
     "pi:web": "node scripts/web-control-plane.mjs",
     "pi:remote": "node scripts/remote-worker.mjs",

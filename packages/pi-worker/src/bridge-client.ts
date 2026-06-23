@@ -5,7 +5,7 @@ import { LocalWorkerCommandHandlers } from "./local-command-handlers";
 import { createWorkerPolicy } from "./policy";
 import { mkdirSync, writeFileSync } from "fs";
 import { dirname } from "path";
-import { installCompanyModelProxy } from "./company-model-proxy";
+import { syncManagedModelProxyConfig } from "./company-model-proxy";
 
 type WorkerSocket = WebSocket;
 
@@ -34,6 +34,7 @@ export class PiWorkerBridgeClient {
         workspaces: this.config.workspaces,
         denyPaths: this.config.denyPaths,
       }),
+      () => syncManagedModelProxyConfig(this.config.serverUrl, this.config.token),
     );
   }
 
@@ -102,7 +103,7 @@ export class PiWorkerBridgeClient {
             mkdirSync(dirname(this.config.secretFile), { recursive: true });
             writeFileSync(this.config.secretFile, message.workerSecret, "utf8");
           }
-          await installCompanyModelProxy(this.config.serverUrl, message.workerSecret).catch((error) => {
+          await syncManagedModelProxyConfig(this.config.serverUrl, message.workerSecret).catch((error) => {
             console.error(error instanceof Error ? error.message : String(error));
           });
         }

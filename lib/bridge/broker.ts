@@ -106,6 +106,7 @@ export class BridgeBroker {
     timeoutMs?: number;
     idempotencyKey?: string;
   }): Promise<unknown> {
+    this.pruneStaleWorkers();
     const workerId = input.workerId ?? (input.sessionId ? this.sessions.getWorkerId(input.sessionId) : undefined);
     if (!workerId) throw new Error("No worker route for command");
 
@@ -238,9 +239,15 @@ export class BridgeBroker {
     return this.events.subscribe(sessionId, listener);
   }
 
+  onlineWorkers(): BridgeWorkerRecord[] {
+    this.pruneStaleWorkers();
+    return this.workers.list();
+  }
+
   diagnostics(): BridgeBrokerDiagnostics {
+    const workers = this.onlineWorkers();
     return {
-      workers: this.workers.list().map((worker) => ({
+      workers: workers.map((worker) => ({
         workerId: worker.workerId,
         workerName: worker.workerName,
         platform: worker.platform,
@@ -359,6 +366,20 @@ export class BridgeBroker {
   private assertProtocol(protocolVersion: number): void {
     if (protocolVersion !== BRIDGE_PROTOCOL_VERSION) {
       throw new Error(`Unsupported bridge protocol version: ${protocolVersion}`);
+    }
+  }
+
+  private pruneStaleWorkers(): void {
+    const ttlMs = Number(process.env.PI_BRIDGE_WORKER_TTL_MS ?? 45_000);
+    const now = Date.now();
+    for (const worker of this.workers.list()) {
+      if (now - worker.lastSeenAt <= ttlMs) continue;
+      getBridgePersistentStore().appendAudit({
+        type: "worker_stale_unregistered",
+        workerId: worker.workerId,
+        message: `No heartbeat for ${now - worker.lastSeenAt}ms`,
+      });
+      this.unregisterWorker(worker.workerId);
     }
   }
 }
