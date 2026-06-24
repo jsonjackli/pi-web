@@ -9,6 +9,8 @@ const server = getArg("server", process.env.PI_WORKER_SERVER ?? "http://127.0.0.
 const name = getArg("name", process.env.PI_WORKER_NAME ?? "PiLocalWorker");
 const cwd = expandHome(getArg("cwd", process.env.PI_WORKER_CWD ?? process.cwd()));
 const workspaces = getArg("workspaces", process.env.PI_WORKER_WORKSPACES);
+const defaultAgent = getArg("default-agent", process.env.PI_WORKER_DEFAULT_AGENT);
+const agentCapabilities = getArg("agent-capabilities", process.env.PI_WORKER_AGENT_CAPABILITIES);
 const secretFile = getArg("secret-file", process.env.PI_WORKER_SECRET_FILE ?? join(process.cwd(), ".pi-worker-secret"));
 const workerAgentDir = expandHome(getArg("agent-dir", process.env.PI_WORKER_AGENT_DIR ?? join(homedir(), ".pi-web", "runtime-agent")));
 const workerSessionDir = expandHome(getArg(
@@ -43,6 +45,8 @@ try {
   console.log(`Starting local worker "${name}" for ${server}`);
   console.log(`Worker cwd: ${cwd}`);
   if (workspaces) console.log(`Worker workspaces: ${workspaces}`);
+  if (defaultAgent) console.log(`Worker default agent: ${defaultAgent}`);
+  if (agentCapabilities) console.log(`Worker agent capabilities: ${agentCapabilities}`);
   console.log(`Worker agent dir: ${workerAgentDir}`);
   console.log(`Worker session dir: ${workerSessionDir}`);
   console.log(`Secret file: ${secretFile}`);
@@ -55,6 +59,8 @@ try {
     "--name", name,
     "--cwd", cwd,
     ...(workspaces ? ["--workspaces", workspaces] : []),
+    ...(defaultAgent ? ["--default-agent", defaultAgent] : []),
+    ...(agentCapabilities ? ["--agent-capabilities", agentCapabilities] : []),
     ...(debug ? ["--debug", "true"] : []),
     "--secret-file", secretFile,
   ], {

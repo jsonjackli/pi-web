@@ -98,6 +98,8 @@ export class PiWorkerPollingClient {
       platform: `${process.platform}-${process.arch}`,
       cwd: this.config.cwd,
       workspaces: this.config.workspaces,
+      capabilities: this.config.capabilities,
+      defaultAgent: this.config.defaultAgent,
       version: process.env.npm_package_version,
     };
 
@@ -276,6 +278,8 @@ export class PiWorkerPollingClient {
         workerId: this.workerId,
         activeSessionIds: this.handlers.getActiveSessionIds(),
         workspaces: this.config.workspaces,
+        capabilities: this.config.capabilities,
+        defaultAgent: this.config.defaultAgent,
       }).catch((error) => {
         console.error(error instanceof Error ? error.message : String(error));
       });

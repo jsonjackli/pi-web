@@ -24,7 +24,7 @@ export function registerPollingWorker(hello: WorkerHelloMessage): { workerId: st
   if (!validation.ok) throw new Error("Invalid or expired worker token");
 
   const transport = new BridgePollingTransport();
-  const record = getBridgeBroker().registerWorker(hello, transport, {
+  const record = getBridgeBroker().registerWorker({ ...hello, workerId: hello.workerId ?? validation.workerId }, transport, {
     workerSecret: validation.workerSecret,
   });
 

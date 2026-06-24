@@ -8,6 +8,7 @@ export interface WorkerPairingToken {
 
 export interface WorkerTokenValidation {
   ok: boolean;
+  workerId?: string;
   workerSecret?: string;
 }
 
@@ -32,7 +33,7 @@ class BridgeWorkerAuthStore {
   validate(token: string): WorkerTokenValidation {
     const tokenHash = hashSecret(token);
     const secretRecord = this.workerSecrets.get(tokenHash);
-    if (secretRecord) return { ok: true, workerSecret: secretRecord.secret };
+    if (secretRecord) return { ok: true, workerId: secretRecord.workerId || undefined, workerSecret: secretRecord.secret };
 
     const expiresAt = this.pairingTokens.get(token);
     if (!expiresAt) return { ok: false };

@@ -83,6 +83,8 @@ export class PiWorkerBridgeClient {
       platform: `${process.platform}-${process.arch}`,
       cwd: this.config.cwd,
       workspaces: this.config.workspaces,
+      capabilities: this.config.capabilities,
+      defaultAgent: this.config.defaultAgent,
       version: process.env.npm_package_version,
     };
     this.send(hello);
@@ -180,6 +182,9 @@ export class PiWorkerBridgeClient {
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         workerId: this.workerId,
         activeSessionIds: this.handlers.getActiveSessionIds(),
+        workspaces: this.config.workspaces,
+        capabilities: this.config.capabilities,
+        defaultAgent: this.config.defaultAgent,
       });
     }, 15_000);
   }

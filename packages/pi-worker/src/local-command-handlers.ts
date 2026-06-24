@@ -1,3 +1,4 @@
+import { spawn } from "child_process";
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "fs";
 import { join } from "path";
 import type { RuntimeAgentEvent } from "../../../lib/agent-runtime";
@@ -12,6 +13,7 @@ type Handler = (request: BridgeCommandRequest) => Promise<HandlerResult>;
 type DiagnosticEmitter = (label: string, details: unknown) => void;
 const IGNORED_NAMES = new Set(["node_modules", ".git", ".next", "dist", "build", "__pycache__", ".turbo", ".cache", "coverage", ".DS_Store"]);
 const TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
+const CLI_OUTPUT_MAX_CHARS = 24_000;
 
 function requireString(value: unknown, name: string): string {
   if (typeof value !== "string" || !value) throw new Error(`${name} is required`);
@@ -24,6 +26,45 @@ function optionalString(value: unknown): string | undefined {
 
 function optionalStringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
+}
+
+function runCli(input: { cwd: string; command: string; prompt: string; timeoutMs?: number }): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(input.command, {
+      cwd: input.cwd,
+      shell: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, PI_EXECUTOR_PROMPT: input.prompt },
+    });
+    let stdout = "";
+    let stderr = "";
+    const timeout = setTimeout(() => {
+      child.kill("SIGTERM");
+      reject(new Error("CLI adapter timed out."));
+    }, input.timeoutMs ?? 4 * 60 * 60 * 1000);
+
+    child.stdout.on("data", (chunk) => {
+      stdout = compactCliOutput(`${stdout}${chunk.toString()}`);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr = compactCliOutput(`${stderr}${chunk.toString()}`);
+    });
+    child.on("error", (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timeout);
+      resolve({ exitCode: code ?? 1, stdout, stderr });
+    });
+    child.stdin.write(input.prompt);
+    child.stdin.end();
+  });
+}
+
+function compactCliOutput(value: string): string {
+  if (value.length <= CLI_OUTPUT_MAX_CHARS) return value;
+  return `${value.slice(0, CLI_OUTPUT_MAX_CHARS)}\n...[truncated]...`;
 }
 
 async function getSessionFileOrThrow(sessionId: string): Promise<string> {
@@ -186,6 +227,22 @@ export class LocalWorkerCommandHandlers {
       const stat = statSync(filePath);
       if (!stat.isFile()) throw new Error(`Not a file: ${filePath}`);
       return { size: stat.size };
+    },
+
+    run_cli: async (request) => {
+      const payload = request.payload ?? {};
+      const cwd = requireString(payload.cwd, "cwd");
+      const command = requireString(payload.command, "command");
+      const prompt = requireString(payload.prompt, "prompt");
+      const timeoutMs = typeof payload.timeoutMs === "number" ? payload.timeoutMs : undefined;
+      const workspaceId = optionalString(payload.workspaceId);
+      const workspace = this.policy.workspaces?.find((item) => workspaceId ? item.workspaceId === workspaceId : item.cwd === cwd);
+      if (this.policy.workspaces && this.policy.workspaces.length > 0 && !workspace) {
+        throw new Error(`Workspace is not registered on this worker: ${workspaceId ?? cwd}`);
+      }
+      if (!existsSync(cwd)) throw new Error(`Directory does not exist: ${cwd}`);
+      await this.enforcePolicy(request, evaluateCwd(cwd, this.policy));
+      return runCli({ cwd, command, prompt, timeoutMs });
     },
 
     delete_session: async (request) => {

@@ -7,6 +7,20 @@ export interface WorkerWorkspace {
   enabled?: boolean;
 }
 
+export type WorkerAgentType = "pi" | "codex" | "claude" | "gemini" | "generic-cli";
+
+export interface WorkerAgentCapability {
+  type: WorkerAgentType;
+  available: boolean;
+  label?: string;
+  configured?: boolean;
+  reason?: string;
+}
+
+export interface WorkerCapabilities {
+  agents: WorkerAgentCapability[];
+}
+
 export type BridgeRequestName =
   | "start_session"
   | "send_command"
@@ -17,6 +31,7 @@ export type BridgeRequestName =
   | "list_files"
   | "read_file"
   | "file_meta"
+  | "run_cli"
   | "delete_session"
   | "rename_session"
   | "sync_models_config";
@@ -33,6 +48,8 @@ export interface WorkerHelloMessage extends BridgeEnvelopeBase {
   platform: string;
   cwd?: string;
   workspaces?: WorkerWorkspace[];
+  capabilities?: WorkerCapabilities;
+  defaultAgent?: WorkerAgentType;
   version?: string;
 }
 
@@ -47,6 +64,8 @@ export interface WorkerHeartbeatMessage extends BridgeEnvelopeBase {
   workerId: string;
   activeSessionIds?: string[];
   workspaces?: WorkerWorkspace[];
+  capabilities?: WorkerCapabilities;
+  defaultAgent?: WorkerAgentType;
 }
 
 export interface BridgeCommandRequest extends BridgeEnvelopeBase {

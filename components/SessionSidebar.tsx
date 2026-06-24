@@ -280,27 +280,59 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     }).catch(() => {});
   }, []);
 
-  const restoredRef = useRef(false);
+  const restoredSessionIdRef = useRef<string | null>(null);
+  const restoreAttemptsRef = useRef<{ sessionId: string | null; count: number }>({ sessionId: null, count: 0 });
 
   useEffect(() => {
     onCwdChange?.(selectedCwd);
   }, [selectedCwd, onCwdChange]);
 
-  // Auto-select cwd and restore session from URL on first load
+  useEffect(() => {
+    if (!initialSessionId) {
+      restoredSessionIdRef.current = null;
+      restoreAttemptsRef.current = { sessionId: null, count: 0 };
+      return;
+    }
+
+    if (selectedSessionId === initialSessionId) {
+      restoredSessionIdRef.current = initialSessionId;
+      onInitialRestoreDone?.();
+      return;
+    }
+
+    if (restoredSessionIdRef.current === initialSessionId) return;
+
+    const target = allSessions.find((s) => s.id === initialSessionId);
+    if (!target) return;
+
+    restoredSessionIdRef.current = initialSessionId;
+    restoreAttemptsRef.current = { sessionId: initialSessionId, count: 0 };
+    setSelectedCwd(target.cwd);
+    onSelectSession(target, true);
+  }, [allSessions, initialSessionId, onInitialRestoreDone, onSelectSession, selectedSessionId]);
+
+  useEffect(() => {
+    if (!initialSessionId || restoredSessionIdRef.current === initialSessionId) return;
+    if (allSessions.some((session) => session.id === initialSessionId)) return;
+
+    const attempts = restoreAttemptsRef.current.sessionId === initialSessionId
+      ? restoreAttemptsRef.current.count
+      : 0;
+    if (attempts >= 8) {
+      onInitialRestoreDone?.();
+      return;
+    }
+
+    restoreAttemptsRef.current = { sessionId: initialSessionId, count: attempts + 1 };
+    const timer = setTimeout(() => {
+      void loadSessions(false);
+    }, 750);
+    return () => clearTimeout(timer);
+  }, [allSessions, initialSessionId, loadSessions, onInitialRestoreDone]);
+
+  // Auto-select cwd on first load
   useEffect(() => {
     if (selectedCwd === null) {
-      // If restoring a session, set cwd to match that session
-      if (initialSessionId && !restoredRef.current) {
-        restoredRef.current = true;
-        const target = allSessions.find((s) => s.id === initialSessionId);
-        if (target) {
-          setSelectedCwd(target.cwd);
-          onSelectSession(target, true);
-          return;
-        }
-        // Session not found — notify parent so it can show the placeholder
-        onInitialRestoreDone?.();
-      }
       const cwds = getRecentCwds(allSessions);
       if (cwds.length > 0) setSelectedCwd(cwds[0]);
       else {
@@ -308,7 +340,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
         if (workerCwd) setSelectedCwd(workerCwd);
       }
     }
-  }, [allSessions, workers, selectedCwd, initialSessionId, onSelectSession, onInitialRestoreDone]);
+  }, [allSessions, workers, selectedCwd]);
 
   const commitCustomPath = useCallback(async () => {
     const path = customPathValue.trim();
@@ -525,7 +557,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
               }}
               title={selectedCwd ?? ""}
             >
-              {selectedCwd ? shortenCwd(selectedCwd, homeDir) : (initialSessionId && !restoredRef.current ? "" : "Select project…")}
+              {selectedCwd ? shortenCwd(selectedCwd, homeDir) : (initialSessionId && restoredSessionIdRef.current !== initialSessionId ? "" : "Select project…")}
             </span>
           </button>
 

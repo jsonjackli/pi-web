@@ -92,6 +92,7 @@ export interface UseAgentSessionOptions {
   chatInputRef?: React.RefObject<ChatInputHandle | null>;
   onBranchDataChange?: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void) => void;
   onSystemPromptChange?: (prompt: string | null) => void;
+  taskId?: string | null;
   setNewSessionModel?: (model: { provider: string; modelId: string } | null) => void;
   setToolPreset?: (preset: "none" | "default" | "full") => void;
 }
@@ -113,7 +114,7 @@ export interface AttachedImage {
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
     session, newSessionCwd, onAgentEnd, onSessionCreated, onSessionForked,
-    modelsRefreshKey, onBranchDataChange, onSystemPromptChange,
+    modelsRefreshKey, onBranchDataChange, onSystemPromptChange, taskId,
   } = opts;
 
   const isNew = session === null && newSessionCwd !== null;
@@ -537,13 +538,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         });
       } else if (session) {
         connectEvents(session.id);
-        await sendAgentCommand(session.id, {
-          type: "prompt",
-          turnId,
-          ownerId,
-          message,
-          ...(piImages?.length ? { images: piImages } : {}),
-        });
+        if (taskId) {
+          const res = await fetch(`/api/executor/tickets/${encodeURIComponent(taskId)}/session-runs`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message, idempotencyKey: `task-session:${taskId}:${turnId}` }),
+          });
+          const body = await res.json().catch(() => ({})) as { error?: string };
+          if (!res.ok || body.error) throw new Error(body.error ?? `HTTP ${res.status}`);
+        } else {
+          await sendAgentCommand(session.id, {
+            type: "prompt",
+            turnId,
+            ownerId,
+            message,
+            ...(piImages?.length ? { images: piImages } : {}),
+          });
+        }
       }
     } catch (e) {
       console.error("Failed to send message:", e);
@@ -551,7 +562,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setAgentPhase(null);
       dispatch({ type: "end" });
     }
-  }, [isNew, newSessionCwd, newSessionModel, toolPreset, thinkingLevel, session, agentRunning, blockedByAnotherWindow, connectEvents, onSessionCreated]);
+  }, [isNew, newSessionCwd, newSessionModel, toolPreset, thinkingLevel, session, agentRunning, blockedByAnotherWindow, connectEvents, onSessionCreated, taskId]);
 
   const handleAbort = useCallback(async () => {
     const sid = sessionIdRef.current;

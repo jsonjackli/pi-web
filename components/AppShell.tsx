@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect } from "react";
+import type React from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { SessionSidebar } from "./SessionSidebar";
 import { ChatWindow } from "./ChatWindow";
@@ -13,6 +14,7 @@ import { BranchNavigator } from "./BranchNavigator";
 import { useTheme } from "@/hooks/useTheme";
 import type { SessionInfo, SessionTreeNode } from "@/lib/types";
 import type { ChatInputHandle } from "./ChatInput";
+import type { ExecutionTicketDetail } from "@/lib/executor/types";
 
 export function AppShell() {
   const router = useRouter();
@@ -90,17 +92,47 @@ export function AppShell() {
   const [fileTabs, setFileTabs] = useState<Tab[]>([]);
   const [activeFileTabId, setActiveFileTabId] = useState<string | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const activeTaskId = searchParams.get("task");
+  const [taskDetail, setTaskDetail] = useState<ExecutionTicketDetail | null>(null);
+
+  useEffect(() => {
+    if (!activeTaskId) {
+      setTaskDetail(null);
+      return;
+    }
+    let cancelled = false;
+    const loadTask = async () => {
+      const res = await fetch(`/api/executor/tickets/${encodeURIComponent(activeTaskId)}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json() as ExecutionTicketDetail;
+      if (!cancelled) setTaskDetail(data);
+    };
+    void loadTask();
+    const timer = setInterval(() => void loadTask(), 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeTaskId]);
 
   const handleAtMention = useCallback((relativePath: string) => {
     chatInputRef.current?.insertText("`" + relativePath + "`");
   }, []);
 
-  const [initialSessionId] = useState<string | null>(() => searchParams.get("session"));
+  const requestedSessionId = searchParams.get("session");
   const [activeCwd, setActiveCwd] = useState<string | null>(null);
   // True once the initial ?session= URL param has been resolved (or confirmed absent)
-  const [initialSessionRestored, setInitialSessionRestored] = useState<boolean>(() => !searchParams.get("session"));
+  const [initialSessionRestored, setInitialSessionRestored] = useState<boolean>(() => !requestedSessionId);
   // Suppresses sessionKey bump in handleCwdChange during the initial URL restore
   const suppressCwdBumpRef = useRef(false);
+
+  useEffect(() => {
+    if (!requestedSessionId) {
+      setInitialSessionRestored(true);
+      return;
+    }
+    setInitialSessionRestored(selectedSession?.id === requestedSessionId);
+  }, [requestedSessionId, selectedSession?.id]);
 
   const handleCwdChange = useCallback((cwd: string | null) => {
     setActiveCwd(cwd);
@@ -239,7 +271,7 @@ export function AppShell() {
         selectedSessionId={selectedSession?.id ?? null}
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
-        initialSessionId={initialSessionId}
+        initialSessionId={requestedSessionId}
         onInitialRestoreDone={handleInitialRestoreDone}
         refreshKey={refreshKey}
         onSessionDeleted={handleSessionDeleted}
@@ -277,6 +309,19 @@ export function AppShell() {
                 <path d="M8 9h.01" />
                 <path d="M12 9h.01" />
                 <path d="M16 9h.01" />
+              </svg>
+            ),
+          },
+          {
+            label: "Executor",
+            onClick: () => { window.location.href = "/executor"; },
+            disabled: false,
+            icon: (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4 7h16" />
+                <path d="M4 12h10" />
+                <path d="M4 17h7" />
+                <path d="m16 15 2 2 4-5" />
               </svg>
             ),
           },
@@ -640,6 +685,7 @@ export function AppShell() {
               onSystemPromptChange={handleSystemPromptChange}
               onSessionStatsChange={handleSessionStatsChange}
               onContextUsageChange={handleContextUsageChange}
+              taskId={activeTaskId}
             />
           ) : showPlaceholder ? (
             activeCwd ? (
@@ -663,6 +709,10 @@ export function AppShell() {
           ) : null}
         </div>
       </div>
+
+      {activeTaskId && taskDetail && (
+        <TaskRail detail={taskDetail} />
+      )}
 
       {/* Right panel: file viewer — always mounted, width animated via CSS */}
       <div
@@ -726,3 +776,105 @@ export function AppShell() {
     </>
   );
 }
+
+function TaskRail({ detail }: { detail: ExecutionTicketDetail }) {
+  const ticket = detail.ticket;
+  const latestRun = detail.runs[0] ?? null;
+  const latestSnapshot = detail.snapshots[0] ?? null;
+  const latestEvents = latestRun ? detail.runEvents.filter((event) => event.runId === latestRun.id).slice(-8) : [];
+
+  return (
+    <aside
+      style={{
+        width: 320,
+        flexShrink: 0,
+        borderLeft: "1px solid var(--border)",
+        background: "var(--bg-panel)",
+        display: "flex",
+        flexDirection: "column",
+        overflow: "auto",
+      }}
+    >
+      <div style={{ padding: 14, borderBottom: "1px solid var(--border)" }}>
+        <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Task Session</div>
+        <div style={{ fontWeight: 700, color: "var(--text)", marginBottom: 4 }}>{ticket.title}</div>
+        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{ticket.key} · {ticket.status} · {ticket.agentProvider}</div>
+      </div>
+
+      <RailSection title="Goal">
+        <p style={railTextStyle}>{ticket.goal || "-"}</p>
+      </RailSection>
+      <RailSection title="Acceptance">
+        <p style={railTextStyle}>{ticket.acceptanceCriteria || "No acceptance criteria yet."}</p>
+      </RailSection>
+      <RailSection title="Delivery">
+        <div style={railPillWrapStyle}>
+          <RailPill label="Worker" value={ticket.repo.workerId || "auto"} />
+          <RailPill label="Workspace" value={ticket.repo.workspaceName || ticket.repo.workspaceId || "-"} />
+          <RailPill label="Branch" value={ticket.repo.currentBranch || latestRun?.branch || ticket.repo.baseBranch || "-"} />
+          <RailPill label="Commit" value={latestRun?.commitSha?.slice(0, 8) || "-"} />
+          <RailPill label="Validation" value={latestRun?.testSummary ? "recorded" : "-"} />
+        </div>
+        {ticket.repo.currentPrUrl || latestRun?.prUrl ? (
+          <a href={ticket.repo.currentPrUrl || latestRun?.prUrl} target="_blank" rel="noreferrer" style={{ color: "var(--accent)", fontSize: 12 }}>
+            Open PR
+          </a>
+        ) : null}
+      </RailSection>
+      <RailSection title="Latest Run">
+        <p style={railTextStyle}>{latestRun ? `${latestRun.id.slice(0, 8)} · ${latestRun.status}` : "No run yet."}</p>
+        {latestRun?.failureReason && <p style={{ ...railTextStyle, color: "#dc2626" }}>{latestRun.failureReason}</p>}
+      </RailSection>
+      <details style={{ padding: "0 14px 14px" }}>
+        <summary style={{ cursor: "pointer", color: "var(--text-muted)", fontWeight: 700, fontSize: 12 }}>Delivery log</summary>
+        <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
+          {latestEvents.map((event) => (
+            <div key={event.id} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 8, background: "var(--bg)" }}>
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{event.type}</div>
+              <div style={{ fontSize: 12, color: "var(--text)" }}>{event.message}</div>
+            </div>
+          ))}
+          {latestEvents.length === 0 && <p style={railTextStyle}>No delivery events yet.</p>}
+        </div>
+      </details>
+      <details style={{ padding: "0 14px 14px" }}>
+        <summary style={{ cursor: "pointer", color: "var(--text-muted)", fontWeight: 700, fontSize: 12 }}>Context snapshot</summary>
+        <pre style={{ whiteSpace: "pre-wrap", fontSize: 11, color: "var(--text-muted)", maxHeight: 260, overflow: "auto" }}>
+          {latestSnapshot?.contextMarkdown || "No snapshot yet."}
+        </pre>
+      </details>
+    </aside>
+  );
+}
+
+function RailSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section style={{ padding: 14, borderBottom: "1px solid var(--border)" }}>
+      <h3 style={{ margin: "0 0 8px", fontSize: 12, color: "var(--text-muted)", textTransform: "uppercase" }}>{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+function RailPill({ label, value }: { label: string; value: string }) {
+  return (
+    <span style={{ border: "1px solid var(--border)", borderRadius: 999, padding: "4px 8px", fontSize: 11, color: "var(--text-muted)" }}>
+      {label}: <strong style={{ color: "var(--text)" }}>{value}</strong>
+    </span>
+  );
+}
+
+const railTextStyle: React.CSSProperties = {
+  margin: 0,
+  whiteSpace: "pre-wrap",
+  color: "var(--text)",
+  fontSize: 12,
+  lineHeight: 1.5,
+};
+
+const railPillWrapStyle: React.CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 6,
+  marginBottom: 8,
+};

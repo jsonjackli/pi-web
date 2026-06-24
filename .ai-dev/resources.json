@@ -1,0 +1,22 @@
+{
+  "ticket": {
+    "id": "11a374ab-afad-442a-8eeb-c04040c54eea",
+    "key": "EX-11A374AB",
+    "sourceRequirementId": "111",
+    "title": "测试"
+  },
+  "repo": {
+    "localPath": "/Users/dsl/Documents/liweijie/技术委员会/AI/pi-web",
+    "baseBranch": "copy-multica",
+    "currentBranch": "ai/EX-11A374AB-3e9dbfe4"
+  },
+  "resources": [],
+  "fetchedResources": [],
+  "diff": {
+    "changedFields": [
+      "initial_snapshot"
+    ],
+    "addedResourceIds": [],
+    "removedResourceIds": []
+  }
+}

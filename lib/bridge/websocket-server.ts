@@ -77,8 +77,9 @@ export class BridgeWebSocketServer {
     const validation = await this.validateToken(message.token);
     const allowed = typeof validation === "boolean" ? validation : validation.ok;
     const workerSecret = typeof validation === "boolean" ? undefined : validation.workerSecret;
+    const validatedWorkerId = typeof validation === "boolean" ? undefined : validation.workerId;
     if (!allowed) throw new Error("Invalid worker token");
-    const record = this.broker.registerWorker(message, {
+    const record = this.broker.registerWorker({ ...message, workerId: message.workerId ?? validatedWorkerId }, {
       send(raw) {
         socket.send(raw);
       },

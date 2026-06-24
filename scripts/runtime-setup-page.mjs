@@ -9,6 +9,7 @@ import { getArg } from "./runtime-common.mjs";
 
 const host = getArg("host", "127.0.0.1");
 const port = Number(getArg("port", "30246"));
+const defaultServerUrl = getArg("server", process.env.PI_WORKER_SERVER ?? "");
 const debugWorker = getArg("debug", process.env.PI_WORKER_DEBUG ?? "false") === "true";
 const configPath = process.env.PI_MACOS_RUNTIME_CONFIG ?? join(homedir(), ".pi-web-macos-runtime.env");
 const defaultSecretFile = join(homedir(), ".pi-worker-secret");
@@ -22,7 +23,7 @@ const server = createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/") return sendHtml(res);
     if (req.method === "GET" && url.pathname === "/api/config") return sendJson(res, readRuntimeConfig());
     if (req.method === "GET" && url.pathname === "/api/status") return sendJson(res, getStatus());
-    if (req.method === "POST" && url.pathname === "/api/start") return startWorker(req, res);
+    if (req.method === "POST" && url.pathname === "/api/start") return await startWorker(req, res);
     if (req.method === "POST" && url.pathname === "/api/stop") return stopWorker(res);
     sendJson(res, { error: "Not found" }, 404);
   } catch (error) {
@@ -72,19 +73,27 @@ async function startWorker(req, res) {
   const name = stringValue(body.name) || hostnameFallback();
   const secretFile = expandHome(stringValue(body.secretFile) || defaultSecretFile);
   const workspaces = parseWorkspaces(body.workspaces, cwd);
+  const defaultAgent = normalizeAgentType(stringValue(body.defaultAgent) || "pi");
+  const agentCapabilities = parseAgentCapabilities(body.agentCapabilities, defaultAgent);
   const noBuild = body.noBuild === true || body.noBuild === "true";
   const debug = body.debug === true || body.debug === "true" || debugWorker;
 
-  writeRuntimeConfig({ serverUrl, cwd, name, workspaces });
+  writeRuntimeConfig({ serverUrl, cwd, name, workspaces, defaultAgent, agentCapabilities });
   logs.length = 0;
   appendLog(`Starting runtime ${name} for ${serverUrl}`);
   appendLog(`Workspaces: ${workspaces.map((workspace) => `${workspace.name || workspace.workspaceId}:${workspace.cwd}`).join(", ")}`);
+  appendLog(`Default agent: ${defaultAgent}`);
 
-  const args = runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, debug, workspaces });
+  const args = runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, debug, workspaces, defaultAgent, agentCapabilities });
   workerProc = spawn(args.command, args.args, {
     cwd: process.cwd(),
     stdio: ["ignore", "pipe", "pipe"],
-    env: process.env,
+    detached: process.platform !== "win32",
+    env: {
+      ...process.env,
+      PI_WORKER_DEFAULT_AGENT: defaultAgent,
+      PI_WORKER_AGENT_CAPABILITIES: JSON.stringify(agentCapabilities),
+    },
   });
   workerProc.stdout.on("data", (chunk) => appendLog(String(chunk)));
   workerProc.stderr.on("data", (chunk) => appendLog(String(chunk)));
@@ -94,15 +103,41 @@ async function startWorker(req, res) {
 }
 
 function stopWorker(res) {
-  if (workerProc && workerProc.exitCode === null) {
-    workerProc.kill("SIGINT");
-  }
+  stopWorkerProcess();
   sendJson(res, { ok: true, status: getStatus() });
 }
 
-function runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, debug, workspaces }) {
+function stopWorkerProcess() {
+  if (!workerProc || workerProc.exitCode !== null) return;
+  try {
+    if (process.platform !== "win32") {
+      process.kill(-workerProc.pid, "SIGINT");
+    } else {
+      workerProc.kill("SIGINT");
+    }
+  } catch {
+    workerProc.kill("SIGINT");
+  }
+  const pid = workerProc.pid;
+  setTimeout(() => {
+    if (!workerProc || workerProc.pid !== pid || workerProc.exitCode !== null) return;
+    try {
+      if (process.platform !== "win32") {
+        process.kill(-pid, "SIGKILL");
+      } else {
+        workerProc.kill("SIGKILL");
+      }
+    } catch {
+      // Process already exited.
+    }
+  }, 5000).unref?.();
+}
+
+function runtimeCommandArgs({ serverUrl, token, cwd, name, secretFile, noBuild, debug, workspaces, defaultAgent, agentCapabilities }) {
   const args = ["--server", serverUrl, "--cwd", cwd, "--name", name, "--secret-file", secretFile];
   if (workspaces?.length) args.push("--workspaces", JSON.stringify(workspaces));
+  if (defaultAgent) args.push("--default-agent", defaultAgent);
+  if (agentCapabilities?.agents?.length) args.push("--agent-capabilities", JSON.stringify(agentCapabilities));
   if (token) args.push("--token", token);
   if (noBuild) args.push("--no-build", "true");
   if (debug) args.push("--debug", "true");
@@ -132,9 +167,11 @@ function appendLog(text) {
 
 function readRuntimeConfig() {
   const config = {
-    serverUrl: "http://127.0.0.1:30146",
+    serverUrl: defaultServerUrl,
     cwd: process.cwd(),
     workspaces: [],
+    defaultAgent: "pi",
+    agentCapabilities: defaultAgentCapabilities("pi"),
     name: hostnameFallback(),
     secretFile: defaultSecretFile,
     noBuild: false,
@@ -159,6 +196,14 @@ function readRuntimeConfig() {
       }
     }
     if (key === "PI_WORKER_NAME") config.name = value;
+    if (key === "PI_WORKER_DEFAULT_AGENT") config.defaultAgent = normalizeAgentType(value);
+    if (key === "PI_WORKER_AGENT_CAPABILITIES") {
+      try {
+        config.agentCapabilities = parseAgentCapabilities(JSON.parse(value), config.defaultAgent);
+      } catch {
+        config.agentCapabilities = defaultAgentCapabilities(config.defaultAgent);
+      }
+    }
   }
   config.cwd = sanitizePathValue(config.cwd, process.cwd());
   config.workspaces = config.workspaces
@@ -170,13 +215,15 @@ function readRuntimeConfig() {
   return config;
 }
 
-function writeRuntimeConfig({ serverUrl, cwd, name, workspaces }) {
+function writeRuntimeConfig({ serverUrl, cwd, name, workspaces, defaultAgent, agentCapabilities }) {
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, [
     `PI_WORKER_SERVER=${quoteEnvValue(serverUrl)}`,
     `PI_WORKER_CWD=${quoteEnvValue(cwd)}`,
     `PI_WORKER_WORKSPACES=${quoteEnvValue(JSON.stringify(workspaces))}`,
     `PI_WORKER_NAME=${quoteEnvValue(name)}`,
+    `PI_WORKER_DEFAULT_AGENT=${quoteEnvValue(defaultAgent)}`,
+    `PI_WORKER_AGENT_CAPABILITIES=${quoteEnvValue(JSON.stringify(agentCapabilities))}`,
     "",
   ].join("\n"), "utf8");
 }
@@ -197,10 +244,13 @@ function sendHtml(res) {
     p { margin: 0 0 18px; color: #666; font-size: 13px; }
     section { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-top: 14px; }
     label { display: grid; gap: 5px; margin-bottom: 12px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #666; }
-    input { height: 34px; border: 1px solid #ccc; border-radius: 6px; padding: 0 9px; font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    input, select { height: 34px; border: 1px solid #ccc; border-radius: 6px; padding: 0 9px; font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     .actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
     .workspace { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 8px; align-items: end; margin-bottom: 8px; }
+    .agents { border: 1px solid #e5e5e5; border-radius: 8px; padding: 12px; margin: 12px 0; display: grid; gap: 8px; }
+    .agents label { margin-bottom: 0; text-transform: none; font-size: 12px; }
+    .agents input[type="checkbox"] { height: auto; margin-right: 8px; }
     button { height: 34px; border: 1px solid #222; border-radius: 6px; padding: 0 12px; background: #171717; color: #fff; cursor: pointer; }
     button.secondary { background: #fff; color: #171717; border-color: #ccc; }
     pre { min-height: 180px; max-height: 320px; overflow: auto; background: #111; color: #e8e8e8; border-radius: 6px; padding: 12px; font-size: 12px; line-height: 1.45; }
@@ -209,7 +259,8 @@ function sendHtml(res) {
       body { background: #151515; color: #eee; }
       section { background: #1d1d1d; border-color: #333; }
       p, label, .status { color: #aaa; }
-      input { background: #151515; border-color: #444; color: #eee; }
+      input, select { background: #151515; border-color: #444; color: #eee; }
+      .agents { border-color: #333; }
       button.secondary { background: #1d1d1d; color: #eee; border-color: #444; }
     }
     @media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
@@ -219,13 +270,13 @@ function sendHtml(res) {
 <body>
 <main>
   <h1>Pi Runtime Setup</h1>
-  <p>Configure this Mac as a local runtime and register it with your pi-web control plane.</p>
+  <p>Configure this Mac as a worker. Paste a setup link from pi-web, or manually enter the Web control-plane URL.</p>
   <section>
     <label>Setup link from pi-web Workers
       <input id="setupUrl" placeholder="http://web-mac:30146/api/workers/runtime-config/..." />
     </label>
     <label>Web server URL
-      <input id="serverUrl" placeholder="http://web-mac:30146" />
+      <input id="serverUrl" placeholder="Leave blank unless you know the Web control-plane URL" />
     </label>
     <div class="row">
       <label>Runtime workspace path
@@ -239,6 +290,21 @@ function sendHtml(res) {
       <div id="workspaces"></div>
     </label>
     <button id="addWorkspace" class="secondary" type="button">Add workspace</button>
+    <div class="agents">
+      <label>Default Agent
+        <select id="defaultAgent">
+          <option value="pi">Pi</option>
+          <option value="codex">Codex</option>
+          <option value="claude">Claude</option>
+          <option value="gemini">Gemini</option>
+          <option value="generic-cli">Generic CLI</option>
+        </select>
+      </label>
+      <label><input id="agent-codex" type="checkbox" /> Codex available on this Mac</label>
+      <label><input id="agent-claude" type="checkbox" /> Claude available on this Mac</label>
+      <label><input id="agent-gemini" type="checkbox" /> Gemini available on this Mac</label>
+      <label><input id="agent-generic-cli" type="checkbox" /> Generic CLI available</label>
+    </div>
     <label>Secret file
       <input id="secretFile" />
     </label>
@@ -254,6 +320,7 @@ function sendHtml(res) {
 </main>
 <script>
 const fields = ["setupUrl", "serverUrl", "cwd", "name", "secretFile"];
+const agentTypes = ["codex", "claude", "gemini", "generic-cli"];
 const $ = (id) => document.getElementById(id);
 let workspaces = [];
 async function init() {
@@ -262,6 +329,11 @@ async function init() {
   $("cwd").value = cfg.cwd || "";
   $("name").value = cfg.name || "";
   $("secretFile").value = cfg.secretFile || "";
+  $("defaultAgent").value = cfg.defaultAgent || "pi";
+  const agents = cfg.agentCapabilities?.agents || [];
+  for (const type of agentTypes) {
+    $("agent-" + type).checked = Boolean(agents.find((agent) => agent.type === type)?.available);
+  }
   workspaces = cfg.workspaces && cfg.workspaces.length ? cfg.workspaces : [{ workspaceId: "default", name: "Default", cwd: cfg.cwd || "", enabled: true }];
   renderWorkspaces();
   await refresh();
@@ -305,15 +377,27 @@ async function refresh() {
   $("logs").scrollTop = $("logs").scrollHeight;
 }
 $("start").onclick = async () => {
-  $("state").textContent = "Starting...";
-  const body = Object.fromEntries(fields.map((id) => [id, $(id).value.trim()]));
-  body.workspaces = workspaces
-    .map((workspace, index) => ({ workspaceId: workspace.workspaceId || "workspace-" + (index + 1), name: workspace.name || "Workspace " + (index + 1), cwd: workspace.cwd, enabled: true }))
-    .filter((workspace) => workspace.cwd);
-  const res = await fetch("/api/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const data = await res.json();
-  if (!res.ok) alert(data.error || "Failed to start runtime");
-  await refresh();
+  try {
+    $("state").textContent = "Starting...";
+    const body = Object.fromEntries(fields.map((id) => [id, $(id).value.trim()]));
+    body.workspaces = workspaces
+      .map((workspace, index) => ({ workspaceId: workspace.workspaceId || "workspace-" + (index + 1), name: workspace.name || "Workspace " + (index + 1), cwd: workspace.cwd, enabled: true }))
+      .filter((workspace) => workspace.cwd);
+    body.defaultAgent = $("defaultAgent").value;
+    body.agentCapabilities = {
+      agents: [
+        { type: "pi", label: "Pi", available: true, configured: true },
+        ...agentTypes.map((type) => ({ type, label: type === "generic-cli" ? "Generic CLI" : type.charAt(0).toUpperCase() + type.slice(1), available: $("agent-" + type).checked, configured: $("agent-" + type).checked })),
+      ],
+    };
+    const res = await fetch("/api/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Failed to start runtime");
+    await refresh();
+  } catch (error) {
+    $("state").textContent = "Start failed";
+    alert(error instanceof Error ? error.message : String(error));
+  }
 };
 $("stop").onclick = async () => {
   await fetch("/api/stop", { method: "POST" });
@@ -368,6 +452,45 @@ function parseWorkspaces(value, fallbackCwd) {
     }))
     .filter((workspace) => workspace.cwd);
   return workspaces.length ? workspaces : [{ workspaceId: "default", name: "Default", cwd: fallbackCwd, enabled: true }];
+}
+
+function parseAgentCapabilities(value, defaultAgent) {
+  const source = Array.isArray(value?.agents) ? value.agents : Array.isArray(value) ? value : defaultAgentCapabilities(defaultAgent).agents;
+  const byType = new Map();
+  for (const agent of source) {
+    const type = normalizeAgentType(agent?.type);
+    byType.set(type, {
+      type,
+      label: agentLabel(type),
+      available: type === "pi" ? true : Boolean(agent?.available),
+      configured: type === "pi" ? true : Boolean(agent?.configured ?? agent?.available),
+      reason: agent?.reason,
+    });
+  }
+  if (!byType.has("pi")) byType.set("pi", { type: "pi", label: "Pi", available: true, configured: true });
+  return { agents: ["pi", "codex", "claude", "gemini", "generic-cli"].map((type) => byType.get(type) || unavailableAgent(type)) };
+}
+
+function defaultAgentCapabilities(defaultAgent) {
+  return parseAgentCapabilities([
+    { type: "pi", available: true, configured: true },
+    { type: "codex", available: defaultAgent === "codex", configured: defaultAgent === "codex" },
+    { type: "claude", available: defaultAgent === "claude", configured: defaultAgent === "claude" },
+    { type: "gemini", available: defaultAgent === "gemini", configured: defaultAgent === "gemini" },
+    { type: "generic-cli", available: defaultAgent === "generic-cli", configured: defaultAgent === "generic-cli" },
+  ], "pi");
+}
+
+function unavailableAgent(type) {
+  return { type, label: agentLabel(type), available: false, configured: false, reason: "Not configured" };
+}
+
+function normalizeAgentType(value) {
+  return ["pi", "codex", "claude", "gemini", "generic-cli"].includes(value) ? value : "pi";
+}
+
+function agentLabel(type) {
+  return type === "generic-cli" ? "Generic CLI" : type.charAt(0).toUpperCase() + type.slice(1);
 }
 
 function normalizeServerUrl(value) {
@@ -452,6 +575,6 @@ function hostnameFallback() {
 }
 
 function shutdown() {
-  if (workerProc && workerProc.exitCode === null) workerProc.kill("SIGINT");
+  stopWorkerProcess();
   server.close(() => process.exit(0));
 }

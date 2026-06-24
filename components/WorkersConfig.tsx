@@ -8,6 +8,8 @@ interface WorkerInfo {
   platform: string;
   cwd?: string;
   workspaces?: Array<{ workspaceId: string; name?: string; cwd: string; enabled?: boolean }>;
+  capabilities?: { agents: Array<{ type: string; available: boolean; label?: string; configured?: boolean; reason?: string }> };
+  defaultAgent?: string;
   version?: string;
   protocolVersion: number;
   connectedAt: number;
@@ -241,8 +243,8 @@ export function WorkersConfig({ onClose }: { onClose: () => void }) {
       <div style={{ width: 760, height: "68vh", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 10, display: "flex", flexDirection: "column", boxShadow: "0 8px 32px rgba(0,0,0,0.18)", overflow: "hidden" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "12px 18px", borderBottom: "1px solid var(--border)", flexShrink: 0 }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
-            <span style={{ fontSize: 15, fontWeight: 700, color: "var(--text)" }}>Workers</span>
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>local bridge connections</span>
+            <span style={{ fontSize: 15, fontWeight: 700, color: "var(--text)" }}>Worker Center</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>invite developer Macs and route tasks</span>
           </div>
           <button onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", fontSize: 20, lineHeight: 1, padding: "2px 6px" }}>x</button>
         </div>
@@ -369,10 +371,31 @@ export function WorkersConfig({ onClose }: { onClose: () => void }) {
                     </div>
                   </div>
                 )}
+                <div style={{ padding: 10, border: "1px solid var(--border)", borderRadius: 5 }}>
+                  <div style={{ fontSize: 10, color: "var(--text-dim)", textTransform: "uppercase", fontWeight: 700 }}>agent capabilities</div>
+                  <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(selectedWorker.capabilities?.agents ?? [{ type: "pi", available: true, label: "Pi" }]).map((agent) => (
+                      <span
+                        key={agent.type}
+                        title={agent.reason}
+                        style={{
+                          border: "1px solid var(--border)",
+                          borderRadius: 999,
+                          padding: "3px 8px",
+                          fontSize: 11,
+                          color: agent.available ? "var(--text)" : "var(--text-dim)",
+                          background: agent.type === selectedWorker.defaultAgent ? "var(--bg-selected)" : "var(--bg)",
+                        }}
+                      >
+                        {agent.label || agent.type}{agent.available ? "" : " unavailable"}{agent.type === selectedWorker.defaultAgent ? " default" : ""}
+                      </span>
+                    ))}
+                  </div>
+                </div>
                 <button onClick={() => revokeWorker(selectedWorker.workerId)} disabled={busy} style={{ alignSelf: "flex-start", height: 28, padding: "0 10px", border: "1px solid rgba(239,68,68,0.35)", borderRadius: 5, background: "none", color: "#ef4444", cursor: busy ? "not-allowed" : "pointer", fontSize: 12 }}>Revoke</button>
               </div>
             ) : (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.6 }}>Create a pairing token to connect a local worker.</div>
+                <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.6 }}>Create a setup link to invite a developer Mac as a worker.</div>
             )}
 
             <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 10 }}>

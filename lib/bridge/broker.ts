@@ -19,6 +19,8 @@ export interface BridgeBrokerDiagnostics {
       platform: string;
       cwd?: string;
       workspaces: BridgeWorkerRecord["workspaces"];
+      capabilities: BridgeWorkerRecord["capabilities"];
+      defaultAgent: BridgeWorkerRecord["defaultAgent"];
       version?: string;
     protocolVersion: number;
     connectedAt: number;
@@ -78,7 +80,7 @@ export class BridgeBroker {
       type: "worker_registered",
       workerId,
       message: hello.workerName ?? hello.platform,
-      details: { platform: hello.platform, cwd: hello.cwd, workspaces: hello.workspaces, version: hello.version },
+      details: { platform: hello.platform, cwd: hello.cwd, workspaces: hello.workspaces, capabilities: hello.capabilities, defaultAgent: hello.defaultAgent, version: hello.version },
     });
     const ready: WorkerReadyMessage = {
       type: "worker_ready",
@@ -317,6 +319,8 @@ export class BridgeBroker {
         platform: worker.platform,
         cwd: worker.cwd,
         workspaces: worker.workspaces,
+        capabilities: worker.capabilities,
+        defaultAgent: worker.defaultAgent,
         version: worker.version,
         protocolVersion: worker.protocolVersion,
         connectedAt: worker.connectedAt,
@@ -362,6 +366,7 @@ export class BridgeBroker {
   private handleHeartbeat(message: WorkerHeartbeatMessage): void {
     this.workers.heartbeat(message.workerId, message.activeSessionIds);
     this.workers.updateWorkspaces(message.workerId, message.workspaces);
+    this.workers.updateCapabilities(message.workerId, message.capabilities, message.defaultAgent);
     for (const sessionId of message.activeSessionIds ?? []) {
       const existing = this.sessions.get(sessionId);
       this.sessions.bind({

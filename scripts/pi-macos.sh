@@ -215,6 +215,12 @@ NODE
     if ! has_arg name "${args[@]}" && [ -n "${PI_WORKER_NAME:-}" ]; then
       args=(--name "$PI_WORKER_NAME" "${args[@]}")
     fi
+    if ! has_arg default-agent "${args[@]}" && [ -n "${PI_WORKER_DEFAULT_AGENT:-}" ]; then
+      args=(--default-agent "$PI_WORKER_DEFAULT_AGENT" "${args[@]}")
+    fi
+    if ! has_arg agent-capabilities "${args[@]}" && [ -n "${PI_WORKER_AGENT_CAPABILITIES:-}" ]; then
+      args=(--agent-capabilities "$PI_WORKER_AGENT_CAPABILITIES" "${args[@]}")
+    fi
     if ! has_arg cwd "${args[@]}"; then
       args=(--cwd "$PWD" "${args[@]}")
     fi
@@ -240,6 +246,12 @@ NODE
         echo "PI_WORKER_WORKSPACES=$(quote_env_value "$(arg_value workspaces "${args[@]}")")"
       fi
       echo "PI_WORKER_NAME=$(quote_env_value "$(arg_value name "${args[@]}")")"
+      if has_arg default-agent "${args[@]}"; then
+        echo "PI_WORKER_DEFAULT_AGENT=$(quote_env_value "$(arg_value default-agent "${args[@]}")")"
+      fi
+      if has_arg agent-capabilities "${args[@]}"; then
+        echo "PI_WORKER_AGENT_CAPABILITIES=$(quote_env_value "$(arg_value agent-capabilities "${args[@]}")")"
+      fi
     } > "$RUNTIME_CONFIG"
     if [ -f "pi-worker-runtime.sh" ]; then
       exec ./pi-worker-runtime.sh "${args[@]}"
