@@ -33,9 +33,23 @@ export interface BridgeBrokerDiagnostics {
 
 interface PendingRequest {
   workerId: string;
+  sessionId?: string;
+  name: BridgeRequestName;
+  sentAt: number;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   timeout: ReturnType<typeof setTimeout>;
+}
+
+export class BridgeCommandError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly details: Record<string, unknown> = {},
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "BridgeCommandError";
+  }
 }
 
 export class BridgeBroker {
@@ -93,7 +107,12 @@ export class BridgeBroker {
     for (const [requestId, request] of this.pending.entries()) {
       if (request.workerId !== workerId) continue;
       clearTimeout(request.timeout);
-      request.reject(new Error(`Worker offline: ${workerId}`));
+      request.reject(new BridgeCommandError("WORKER_OFFLINE", `Worker offline: ${workerId}`, {
+        workerId,
+        sessionId: request.sessionId,
+        name: request.name,
+        requestId,
+      }));
       this.pending.delete(requestId);
     }
   }
@@ -107,12 +126,35 @@ export class BridgeBroker {
     idempotencyKey?: string;
   }): Promise<unknown> {
     this.pruneStaleWorkers();
-    const workerId = input.workerId ?? (input.sessionId ? this.sessions.getWorkerId(input.sessionId) : undefined);
-    if (!workerId) throw new Error("No worker route for command");
+    const route = input.sessionId ? this.sessions.get(input.sessionId) : undefined;
+    const workerId = input.workerId ?? route?.workerId;
+    if (!workerId) {
+      throw new BridgeCommandError("SESSION_ROUTE_MISSING", "No worker route for command", {
+        sessionId: input.sessionId,
+        name: input.name,
+      });
+    }
 
     const worker = this.workers.get(workerId);
-    if (!worker) throw new Error(`Worker offline: ${workerId}`);
+    if (!worker) {
+      if (route) this.sessions.unbind(input.sessionId!);
+      throw new BridgeCommandError(route ? "SESSION_ROUTE_STALE" : "WORKER_OFFLINE", `Worker offline: ${workerId}`, {
+        workerId,
+        sessionId: input.sessionId,
+        name: input.name,
+      });
+    }
     this.assertRateLimit(workerId);
+
+    if (shouldBypassSessionQueue(input)) {
+      return this.sendCommandNow({
+        workerId,
+        sessionId: input.sessionId,
+        name: input.name,
+        payload: input.payload,
+        timeoutMs: input.timeoutMs,
+      });
+    }
 
     const idempotencyKey = input.idempotencyKey ?? getIdempotencyKey(input.payload);
     if (idempotencyKey) {
@@ -166,7 +208,11 @@ export class BridgeBroker {
     timeoutMs?: number;
   }): Promise<unknown> {
     const worker = this.workers.get(input.workerId);
-    if (!worker) throw new Error(`Worker offline: ${input.workerId}`);
+    if (!worker) throw new BridgeCommandError("WORKER_OFFLINE", `Worker offline: ${input.workerId}`, {
+      workerId: input.workerId,
+      sessionId: input.sessionId,
+      name: input.name,
+    });
 
     const requestId = randomUUID();
     const message: BridgeCommandRequest = {
@@ -180,12 +226,30 @@ export class BridgeBroker {
     };
 
     return new Promise((resolve, reject) => {
+      const sentAt = Date.now();
       const timeout = setTimeout(() => {
         this.pending.delete(requestId);
-        reject(new Error(`Bridge command timed out: ${input.name}`));
+        const durationMs = Date.now() - sentAt;
+        getBridgePersistentStore().appendAudit({
+          type: "bridge_command_timeout",
+          workerId: input.workerId,
+          sessionId: input.sessionId,
+          requestId,
+          name: input.name,
+          ok: false,
+          message: "BRIDGE_COMMAND_TIMEOUT",
+          details: { durationMs, timeoutMs: input.timeoutMs ?? this.commandTimeoutMs },
+        });
+        reject(new BridgeCommandError("BRIDGE_COMMAND_TIMEOUT", `Worker did not respond to ${input.name}`, {
+          workerId: input.workerId,
+          sessionId: input.sessionId,
+          requestId,
+          name: input.name,
+          durationMs,
+        }));
       }, input.timeoutMs ?? this.commandTimeoutMs);
 
-      this.pending.set(requestId, { workerId: input.workerId, resolve, reject, timeout });
+      this.pending.set(requestId, { workerId: input.workerId, sessionId: input.sessionId, name: input.name, sentAt, resolve, reject, timeout });
       getBridgePersistentStore().appendAudit({
         type: "command_sent",
         workerId: input.workerId,
@@ -387,4 +451,13 @@ export class BridgeBroker {
 function getIdempotencyKey(payload: Record<string, unknown> | undefined): string | undefined {
   const value = payload?.idempotencyKey;
   return typeof value === "string" && value ? value : undefined;
+}
+
+function shouldBypassSessionQueue(input: { name: BridgeRequestName; payload?: Record<string, unknown> }): boolean {
+  if (input.name === "get_state") return true;
+  if (input.name !== "send_command") return false;
+  const command = input.payload?.command;
+  if (!command || typeof command !== "object" || Array.isArray(command)) return false;
+  const type = (command as { type?: unknown }).type;
+  return type === "abort" || type === "abort_compaction" || type === "get_tools" || type === "get_state";
 }

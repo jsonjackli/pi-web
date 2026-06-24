@@ -9,6 +9,7 @@ import { createWorkerPolicy, evaluateCommand, evaluateCwd, type WorkerPolicy } f
 
 type HandlerResult = unknown;
 type Handler = (request: BridgeCommandRequest) => Promise<HandlerResult>;
+type DiagnosticEmitter = (label: string, details: unknown) => void;
 const IGNORED_NAMES = new Set(["node_modules", ".git", ".next", "dist", "build", "__pycache__", ".turbo", ".cache", "coverage", ".DS_Store"]);
 const TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
 
@@ -40,6 +41,7 @@ export class LocalWorkerCommandHandlers {
     private readonly requestApproval: (request: BridgeApprovalRequest) => Promise<boolean>,
     private readonly policy: WorkerPolicy = createWorkerPolicy(),
     private readonly syncModelsConfig: () => Promise<unknown> = async () => ({ ok: true, skipped: true }),
+    private readonly emitDiagnostic: DiagnosticEmitter = () => undefined,
   ) {}
 
   async handle(request: BridgeCommandRequest): Promise<HandlerResult> {
@@ -70,6 +72,7 @@ export class LocalWorkerCommandHandlers {
         toolNames: optionalStringArray(payload.toolNames),
       });
       this.subscribeToSession(request.workerId, realSessionId);
+      await this.emitSessionContextLoaded("start_session", realSessionId, session.sessionFile);
 
       return {
         sessionId: realSessionId,
@@ -85,6 +88,9 @@ export class LocalWorkerCommandHandlers {
       }
       await this.enforcePolicy(request, evaluateCommand(command as Record<string, unknown>, this.policy));
       this.subscribeToSession(request.workerId, sessionId);
+      if (shouldLogContextForCommand(command as Record<string, unknown>)) {
+        await this.emitSessionContextLoaded("before_command", sessionId, undefined, command as Record<string, unknown>, request);
+      }
       return this.runtime.sendCommand(sessionId, command as Record<string, unknown>);
     },
 
@@ -235,4 +241,134 @@ export class LocalWorkerCommandHandlers {
     });
     if (!approved) throw new Error(`Approval denied: ${decision.reason}`);
   }
+
+  private async emitSessionContextLoaded(
+    reason: "start_session" | "before_command",
+    sessionId: string,
+    sessionFile?: string,
+    command?: Record<string, unknown>,
+    request?: BridgeCommandRequest,
+  ): Promise<void> {
+    try {
+      const filePath = sessionFile || await resolveSessionPath(sessionId);
+      const summary = filePath ? await readSessionContextSummary(filePath) : null;
+      const state = await this.runtime.getState(sessionId).catch(() => null);
+      const agentState = state?.state && typeof state.state === "object" ? state.state as Record<string, unknown> : {};
+      this.emitDiagnostic("session_history_loaded", {
+        reason,
+        requestId: request?.requestId,
+        workerId: request?.workerId,
+        turnId: typeof command?.turnId === "string" ? command.turnId : undefined,
+        sessionId,
+        sessionFile: filePath,
+        cwd: summary?.cwd,
+        leafId: summary?.leafId,
+        historyEntryCount: summary?.entryCount,
+        historyMessageCount: summary?.messageCount,
+        historyTail: summary?.historyTail,
+        model: summary?.model ?? agentState.model,
+        thinkingLevel: summary?.thinkingLevel ?? agentState.thinkingLevel,
+        contextUsage: agentState.contextUsage ?? null,
+        isStreaming: agentState.isStreaming,
+        nextCommand: command ? summarizeNextCommand(command) : undefined,
+      });
+    } catch (error) {
+      this.emitDiagnostic("session_history_loaded", {
+        reason,
+        requestId: request?.requestId,
+        workerId: request?.workerId,
+        turnId: typeof command?.turnId === "string" ? command.turnId : undefined,
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+        nextCommand: command ? summarizeNextCommand(command) : undefined,
+      });
+    }
+  }
+}
+
+async function readSessionContextSummary(filePath: string): Promise<{
+  cwd?: string;
+  leafId: string | null;
+  entryCount: number;
+  messageCount: number;
+  historyTail: Array<Record<string, unknown>>;
+  thinkingLevel?: string;
+  model?: unknown;
+}> {
+  const { SessionManager } = await loadPiCodingAgent();
+  const sm = SessionManager.open(filePath);
+  const entries = sm.getEntries() as never;
+  const leafId = sm.getLeafId();
+  const context = await buildSessionContext(entries, leafId);
+  return {
+    cwd: sm.getHeader()?.cwd,
+    leafId,
+    entryCount: (entries as unknown[]).length,
+    messageCount: context.messages.length,
+    historyTail: summarizeHistoryTail(context.messages as unknown[]),
+    thinkingLevel: context.thinkingLevel,
+    model: context.model,
+  };
+}
+
+function shouldLogContextForCommand(command: Record<string, unknown>): boolean {
+  return command.type === "prompt" || command.type === "steer" || command.type === "follow_up";
+}
+
+function summarizeNextCommand(command: Record<string, unknown>): Record<string, unknown> {
+  const message = typeof command.message === "string" ? command.message : undefined;
+  return {
+    type: command.type,
+    messageChars: message?.length,
+    hasImages: Array.isArray(command.images) && command.images.length > 0,
+  };
+}
+
+function summarizeHistoryTail(messages: unknown[]): Array<Record<string, unknown>> {
+  return messages.slice(-3).map((message) => {
+    const record = isRecord(message) ? message : {};
+    const content = record.content;
+    const text = extractText(content);
+    const toolCalls = extractToolCalls(content);
+    return {
+      role: record.role,
+      text: text ? preview(text, 120) : undefined,
+      textChars: text ? text.length : undefined,
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      isError: record.isError === true ? true : undefined,
+    };
+  });
+}
+
+function extractText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (!isRecord(block)) return "";
+      if (typeof block.text === "string") return block.text;
+      if (typeof block.content === "string" && (block.type === "text" || block.type === "thinking")) return block.content;
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function extractToolCalls(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  return content
+    .map((block) => {
+      if (!isRecord(block) || block.type !== "toolCall") return "";
+      return typeof block.toolName === "string" ? block.toolName : typeof block.name === "string" ? block.name : "";
+    })
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function preview(value: string, max = 200): string {
+  return value.length > max ? `${value.slice(0, max)}...` : value;
 }

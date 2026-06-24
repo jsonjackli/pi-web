@@ -32,6 +32,7 @@ function phaseLabel(phase: AgentPhase): string {
     return `Running ${names.slice(0, 2).join(", ")} (+${names.length - 2})...`;
   }
   if (phase?.kind === "waiting_model") return "Waiting for model...";
+  if (phase?.kind === "stopping") return "Stopping...";
   return "Thinking...";
 }
 
@@ -96,7 +97,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
     agentRunning, modelNames, modelList, modelPolicy, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, displayModel: displayModelValue, sessionStats,
-    agentPhase,
+    agentPhase, runError, blockedByAnotherWindow,
     isNew,
     messagesEndRef, scrollContainerRef,
     lastUserMsgRef,
@@ -362,6 +363,12 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
               </div>
             )}
 
+            {runError && (
+              <div className="my-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-600">
+                {runError}
+              </div>
+            )}
+
             {agentRunning && (
               <div style={{ height: scrollContainerRef.current ? scrollContainerRef.current.clientHeight : "80vh" }} />
             )}
@@ -378,6 +385,11 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onSessionCreate
       </div>
 
       <div className="relative">
+        {blockedByAnotherWindow && (
+          <div className="mx-auto mb-2 max-w-[820px] px-4 text-[12px] text-amber-600">
+            Another window is running this session
+          </div>
+        )}
         {chatInputElement}
       </div>
       </>

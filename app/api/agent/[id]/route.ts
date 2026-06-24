@@ -27,7 +27,7 @@ export async function POST(
     if ((error as Error & { status?: number }).status === 404) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json(errorResponse(error), { status: 500 });
   }
 }
 
@@ -41,6 +41,17 @@ export async function GET(
   try {
     return NextResponse.json(await getAgentRuntime().getState(id));
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json(errorResponse(error), { status: 500 });
   }
+}
+
+function errorResponse(error: unknown): { error: string; code?: string; details?: unknown } {
+  const record = error as { code?: unknown; details?: unknown; message?: unknown };
+  const code = typeof record.code === "string" ? record.code : undefined;
+  const message = typeof record.message === "string" ? record.message : String(error);
+  return {
+    error: code ? `${code}: ${message.replace(new RegExp(`^${code}:\\s*`), "")}` : message,
+    ...(code ? { code } : {}),
+    ...(record.details ? { details: record.details } : {}),
+  };
 }

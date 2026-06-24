@@ -52,7 +52,35 @@ interface AgentEvent {
 export type AgentPhase =
   | { kind: "waiting_model" }
   | { kind: "running_tools"; tools: { id: string; name: string }[] }
+  | { kind: "stopping" }
   | null;
+
+interface RunState {
+  turnId?: string;
+  ownerId?: string;
+  commandType?: string;
+  phase?: string | null;
+  startedAt?: number;
+  lastEventAt?: number;
+  abortRequestedAt?: number;
+}
+
+interface AgentStatePayload {
+  running: boolean;
+  state?: {
+    isStreaming?: boolean;
+    isCompacting?: boolean;
+    contextUsage?: { percent: number | null; contextWindow: number; tokens: number | null } | null;
+    systemPrompt?: string;
+    thinkingLevel?: string;
+    activeTurnId?: string;
+    phase?: string | null;
+    startedAt?: number;
+    lastEventAt?: number;
+    abortRequestedAt?: number;
+    activeRun?: RunState | null;
+  };
+}
 
 export interface UseAgentSessionOptions {
   session: SessionInfo | null;
@@ -115,9 +143,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [isCompacting, setIsCompacting] = useState(false);
   const [compactError, setCompactError] = useState<string | null>(null);
   const [agentPhase, setAgentPhase] = useState<AgentPhase>(null);
+  const [activeRun, setActiveRun] = useState<RunState | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const connectEventsRef = useRef<((sid: string) => void) | null>(null);
   const sessionIdRef = useRef<string | null>(session?.id ?? null);
+  const ownerIdRef = useRef<string>(getWindowOwnerId());
   const agentRunningRef = useRef(false);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
   const initialScrollDoneRef = useRef(false);
@@ -131,6 +163,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const currentModel = currentModelOverride ?? data?.context.model ?? pendingModel ?? null;
   const displayModel = isNew ? newSessionModel : currentModel;
+  const activeRunOwnedByThisWindow = !activeRun?.ownerId || activeRun.ownerId === ownerIdRef.current;
+  const blockedByAnotherWindow = Boolean(activeRun?.turnId && !activeRunOwnedByThisWindow);
 
   const sessionStats = (() => {
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -149,6 +183,49 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return total > 0 ? { tokens, cost } : null;
   })();
 
+  const applyAgentState = useCallback((agentState: AgentStatePayload | null | undefined) => {
+    const state = agentState?.state;
+    if (!state) {
+      setActiveRun(null);
+      return;
+    }
+    const run = state.activeRun ?? (state.activeTurnId ? {
+      turnId: state.activeTurnId,
+      phase: state.phase,
+      startedAt: state.startedAt,
+      lastEventAt: state.lastEventAt,
+      abortRequestedAt: state.abortRequestedAt,
+    } : null);
+    setActiveRun(run);
+    if (state.isCompacting !== undefined) setIsCompacting(state.isCompacting);
+    if (state.contextUsage !== undefined) setContextUsage(state.contextUsage ?? null);
+    if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
+    if (state.thinkingLevel !== undefined) setThinkingLevel((state.thinkingLevel as ThinkingLevelOption) ?? "auto");
+    if (run?.turnId || state.isStreaming) {
+      setAgentRunning(true);
+      setAgentPhase(run?.phase === "aborting" ? { kind: "stopping" } : { kind: "waiting_model" });
+      dispatch({ type: "start" });
+    } else {
+      setAgentRunning(false);
+      setAgentPhase(null);
+      dispatch({ type: "end" });
+    }
+  }, []);
+
+  const reconcileSession = useCallback(async (sid: string) => {
+    try {
+      const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const agentState = await res.json() as AgentStatePayload;
+      applyAgentState(agentState);
+      if (agentState.state?.activeTurnId && !eventSourceRef.current) connectEventsRef.current?.(sid);
+      return agentState;
+    } catch (e) {
+      setRunError(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }, [applyAgentState]);
+
   const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false) => {
     try {
       if (showLoading) setLoading(true);
@@ -166,7 +243,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return null;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = await res.json() as SessionData & { agentState?: { running: boolean; state?: { isStreaming?: boolean; isCompacting?: boolean; contextUsage?: { percent: number | null; contextWindow: number; tokens: number | null } | null; systemPrompt?: string; thinkingLevel?: string } } };
+      const d = await res.json() as SessionData & { agentState?: AgentStatePayload };
       setData(d);
       setActiveLeafId(d.leafId);
       setMessages(d.context.messages);
@@ -177,6 +254,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!d.agentState?.state?.thinkingLevel && d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
         setThinkingLevel(d.context.thinkingLevel as ThinkingLevelOption);
       }
+      if (d.agentState) applyAgentState(d.agentState);
       return d.agentState ?? null;
     } catch (e) {
       setError(String(e));
@@ -184,7 +262,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       if (showLoading) setLoading(false);
     }
-  }, []);
+  }, [applyAgentState]);
 
   const loadContext = useCallback(async (sid: string, leafId: string | null) => {
     try {
@@ -238,6 +316,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
     };
   }, []);
+  connectEventsRef.current = connectEvents;
 
   useEffect(() => {
     agentRunningRef.current = agentRunning;
@@ -245,6 +324,68 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleAgentEvent = useCallback((event: AgentEvent) => {
     switch (event.type) {
+      case "connected":
+        if (sessionIdRef.current) void reconcileSession(sessionIdRef.current);
+        break;
+      case "run_start":
+      case "model_request_start": {
+        const turnId = typeof event.turnId === "string" ? event.turnId : undefined;
+        setRunError(null);
+        setActiveRun({
+          turnId,
+          ownerId: typeof event.ownerId === "string" ? event.ownerId : undefined,
+          commandType: typeof event.commandType === "string" ? event.commandType : undefined,
+          phase: typeof event.phase === "string" ? event.phase : "waiting_model",
+          startedAt: typeof event.startedAt === "number" ? event.startedAt : Date.now(),
+          lastEventAt: typeof event.lastEventAt === "number" ? event.lastEventAt : Date.now(),
+          abortRequestedAt: typeof event.abortRequestedAt === "number" ? event.abortRequestedAt : undefined,
+        });
+        setAgentRunning(true);
+        setAgentPhase({ kind: "waiting_model" });
+        dispatch({ type: "start" });
+        break;
+      }
+      case "model_first_token":
+        setActiveRun((prev) => prev ? { ...prev, phase: "streaming", lastEventAt: Date.now() } : prev);
+        setAgentPhase(null);
+        break;
+      case "run_abort_requested":
+        setActiveRun((prev) => prev ? { ...prev, phase: "aborting", abortRequestedAt: Date.now(), lastEventAt: Date.now() } : prev);
+        setAgentPhase({ kind: "stopping" });
+        break;
+      case "run_abort_ack":
+        setAgentRunning(false);
+        setAgentPhase(null);
+        dispatch({ type: "end" });
+        if (sessionIdRef.current) {
+          setTimeout(() => {
+            if (sessionIdRef.current) void reconcileSession(sessionIdRef.current);
+          }, 2000);
+        }
+        break;
+      case "run_abort_timeout":
+        setRunError(typeof event.errorMessage === "string" ? event.errorMessage : "Abort requested but the model task did not finish");
+        setAgentRunning(false);
+        setAgentPhase(null);
+        dispatch({ type: "end" });
+        break;
+      case "run_error":
+        setRunError(typeof event.errorMessage === "string" ? event.errorMessage : "Agent run failed");
+        setActiveRun(null);
+        setAgentRunning(false);
+        setAgentPhase(null);
+        dispatch({ type: "end" });
+        if (sessionIdRef.current) loadSession(sessionIdRef.current);
+        break;
+      case "run_end":
+        setActiveRun(null);
+        setRunError(null);
+        setAgentRunning(false);
+        setAgentPhase(null);
+        dispatch({ type: "end" });
+        if (sessionIdRef.current) loadSession(sessionIdRef.current);
+        onAgentEnd?.();
+        break;
       case "agent_start":
         setAgentRunning(true);
         setAgentPhase({ kind: "waiting_model" });
@@ -329,12 +470,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         break;
     }
-  }, [loadSession, onAgentEnd]);
+  }, [loadSession, onAgentEnd, reconcileSession]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
     if (!message.trim() && !images?.length) return;
+    if (blockedByAnotherWindow) {
+      setRunError("Another window is running this session");
+      return;
+    }
     if (agentRunning) return;
+    const turnId = createTurnId();
+    const ownerId = ownerIdRef.current;
 
     const imageBlocks = images?.map((img) => ({ type: "image" as const, source: { type: "base64" as const, media_type: img.mimeType, data: img.data } }));
     const userMsg: AgentMessage = {
@@ -364,6 +511,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           body: JSON.stringify({
             cwd: newSessionCwd,
             type: "prompt",
+            turnId,
+            ownerId,
             message,
             toolNames,
             ...(piImages?.length ? { images: piImages } : {}),
@@ -390,6 +539,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         connectEvents(session.id);
         await sendAgentCommand(session.id, {
           type: "prompt",
+          turnId,
+          ownerId,
           message,
           ...(piImages?.length ? { images: piImages } : {}),
         });
@@ -400,21 +551,28 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setAgentPhase(null);
       dispatch({ type: "end" });
     }
-  }, [isNew, newSessionCwd, newSessionModel, toolPreset, thinkingLevel, session, agentRunning, connectEvents, onSessionCreated]);
+  }, [isNew, newSessionCwd, newSessionModel, toolPreset, thinkingLevel, session, agentRunning, blockedByAnotherWindow, connectEvents, onSessionCreated]);
 
   const handleAbort = useCallback(async () => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    setAgentRunning(false);
+    setAgentPhase(null);
+    setRetryInfo(null);
+    dispatch({ type: "end" });
     try {
-      await sendAgentCommand(sid, { type: "abort" });
+      await sendAgentCommand(sid, { type: "abort", turnId: activeRun?.turnId, ownerId: ownerIdRef.current });
+      await reconcileSession(sid);
     } catch (e) {
       console.error("Failed to abort:", e);
+      setRunError(e instanceof Error ? e.message : String(e));
     }
-  }, []);
+  }, [activeRun?.turnId, reconcileSession]);
 
   const handleFork = useCallback(async (entryId: string) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (activeRun?.turnId) return;
     setForkingEntryId(entryId);
     try {
       const result = await sendAgentCommand<{ cancelled?: boolean; newSessionId?: string }>(sid, {
@@ -430,25 +588,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       setForkingEntryId(null);
     }
-  }, [onSessionForked]);
+  }, [activeRun?.turnId, onSessionForked]);
 
   const handleNavigate = useCallback(async (entryId: string) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (activeRun?.turnId) return;
     sendAgentCommand(sid, { type: "navigate_tree", targetId: entryId }).catch(() => {});
     setActiveLeafId(entryId);
     await loadContext(sid, entryId);
-  }, [loadContext]);
+  }, [activeRun?.turnId, loadContext]);
 
   const handleLeafChange = useCallback(async (leafId: string | null) => {
     setActiveLeafId(leafId);
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (activeRun?.turnId) return;
     await loadContext(sid, leafId);
     if (leafId) {
       sendAgentCommand(sid, { type: "navigate_tree", targetId: leafId }).catch(() => {});
     }
-  }, [loadContext]);
+  }, [activeRun?.turnId, loadContext]);
 
   const handleModelChange = useCallback(async (provider: string, modelId: string) => {
     if (isNew) {
@@ -457,17 +617,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (activeRun?.turnId) return;
     try {
       await sendAgentCommand(sid, { type: "set_model", provider, modelId });
       setCurrentModelOverride({ provider, modelId });
     } catch (e) {
       console.error("Failed to set model:", e);
     }
-  }, [isNew, setNewSessionModel]);
+  }, [activeRun?.turnId, isNew, setNewSessionModel]);
 
   const handleCompact = useCallback(async () => {
     const sid = sessionIdRef.current;
-    if (!sid || isCompacting) return;
+    if (!sid || isCompacting || activeRun?.turnId) return;
     setIsCompacting(true);
     setCompactError(null);
     try {
@@ -478,39 +639,51 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       setIsCompacting(false);
     }
-  }, [isCompacting, loadSession]);
+  }, [activeRun?.turnId, isCompacting, loadSession]);
 
   const handleSteer = useCallback(async (message: string, images?: AttachedImage[]) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (blockedByAnotherWindow) {
+      setRunError("Another window is running this session");
+      return;
+    }
     setMessages((prev) => [...prev, { role: "user", content: `[steer] ${message}`, timestamp: Date.now() } as AgentMessage]);
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     try {
       await sendAgentCommand(sid, {
         type: "steer",
+        turnId: activeRun?.turnId,
+        ownerId: ownerIdRef.current,
         message,
         ...(piImages?.length ? { images: piImages } : {}),
       });
     } catch (e) {
       console.error("Failed to steer:", e);
     }
-  }, []);
+  }, [activeRun?.turnId, blockedByAnotherWindow]);
 
   const handleFollowUp = useCallback(async (message: string, images?: AttachedImage[]) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (blockedByAnotherWindow) {
+      setRunError("Another window is running this session");
+      return;
+    }
     setMessages((prev) => [...prev, { role: "user", content: message, timestamp: Date.now() } as AgentMessage]);
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     try {
       await sendAgentCommand(sid, {
         type: "follow_up",
+        turnId: activeRun?.turnId,
+        ownerId: ownerIdRef.current,
         message,
         ...(piImages?.length ? { images: piImages } : {}),
       });
     } catch (e) {
       console.error("Failed to follow up:", e);
     }
-  }, []);
+  }, [activeRun?.turnId, blockedByAnotherWindow]);
 
   const handleAbortCompaction = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -520,19 +693,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } catch (e) {
       console.error("Failed to abort compaction:", e);
     }
-  }, []);
+  }, [activeRun?.turnId]);
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevelOption) => {
     setThinkingLevel(level);
     if (level === "auto") return; // "auto" leaves pi's current setting untouched
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (activeRun?.turnId) return;
     try {
       await sendAgentCommand(sid, { type: "set_thinking_level", level });
     } catch (e) {
       console.error("Failed to set thinking level:", e);
     }
-  }, []);
+  }, [activeRun?.turnId]);
 
   const handleToolPresetChange = useCallback(async (preset: "none" | "default" | "full") => {
     const { PRESET_NONE, PRESET_DEFAULT, PRESET_FULL } = await import("@/components/ToolPanel");
@@ -540,12 +714,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setToolPresetState(preset);
     const sid = sessionIdRef.current;
     if (!sid) return;
+    if (activeRun?.turnId) return;
     try {
       await sendAgentCommand(sid, { type: "set_tools", toolNames });
     } catch (e) {
       console.error("Failed to set tools:", e);
     }
-  }, [setToolPresetState]);
+  }, [activeRun?.turnId, setToolPresetState]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     messagesEndRef.current?.scrollIntoView({ behavior });
@@ -597,6 +772,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [data?.tree, activeLeafId, handleLeafChange, onBranchDataChange]);
 
   useEffect(() => {
+    if (!agentRunning || agentPhase?.kind !== "waiting_model") return;
+    const timer = setTimeout(() => {
+      const sid = sessionIdRef.current;
+      if (sid) void reconcileSession(sid);
+    }, 15_000);
+    return () => clearTimeout(timer);
+  }, [agentRunning, agentPhase, reconcileSession]);
+
+  useEffect(() => {
     if (messages.length > 0) {
       if (pendingScrollToUserRef.current) {
         pendingScrollToUserRef.current = false;
@@ -645,7 +829,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunning, modelNames, modelList, modelPolicy, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, currentModel, displayModel, sessionStats,
-    agentPhase,
+    agentPhase, activeRun, runError, blockedByAnotherWindow,
     isNew,
     // Refs
     sessionIdRef, eventSourceRef, messagesEndRef, scrollContainerRef,
@@ -658,4 +842,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Subscriptions
     handleAgentEventRef,
   };
+}
+
+function createTurnId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
+  return `turn_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+}
+
+function getWindowOwnerId(): string {
+  if (typeof window === "undefined") return `owner_${Date.now()}`;
+  const key = "pi-web-window-owner-id";
+  const existing = window.sessionStorage.getItem(key);
+  if (existing) return existing;
+  const next = `owner_${createTurnId()}`;
+  window.sessionStorage.setItem(key, next);
+  return next;
 }

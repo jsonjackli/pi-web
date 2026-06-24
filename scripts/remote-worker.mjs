@@ -16,6 +16,7 @@ const workerSessionDir = expandHome(getArg(
   process.env.PI_WORKER_SESSION_DIR ?? process.env.PI_CODING_AGENT_SESSION_DIR ?? join(homedir(), ".pi", "agent", "sessions"),
 ));
 const noBuild = getArg("no-build", process.env.PI_WORKER_NO_BUILD ?? "false") === "true";
+const debug = getArg("debug", process.env.PI_WORKER_DEBUG ?? "false") === "true";
 const explicitToken = getArg("token", process.env.PI_WORKER_TOKEN);
 let token = explicitToken;
 
@@ -54,6 +55,7 @@ try {
     "--name", name,
     "--cwd", cwd,
     ...(workspaces ? ["--workspaces", workspaces] : []),
+    ...(debug ? ["--debug", "true"] : []),
     "--secret-file", secretFile,
   ], {
     env: {

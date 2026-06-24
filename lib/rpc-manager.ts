@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import { cacheSessionPath, getAgentDir } from "./session-reader";
 import { loadPiCodingAgent } from "./pi-coding-agent-loader";
 import type { AgentSessionLike, ToolInfo } from "./pi-types";
@@ -13,6 +14,21 @@ export interface AgentEvent {
 
 type EventListener = (event: AgentEvent) => void;
 
+type RunPhase = "accepted" | "waiting_model" | "streaming" | "running_tools" | "aborting" | "ended" | "error";
+
+interface ActiveRunState {
+  turnId: string;
+  ownerId?: string;
+  commandType: string;
+  phase: RunPhase;
+  startedAt: number;
+  lastEventAt: number;
+  abortRequestedAt?: number;
+  firstTokenAt?: number;
+}
+
+const ABORT_TIMEOUT_MS = 8_000;
+
 // ============================================================================
 // AgentSessionWrapper
 // Wraps AgentSession with the same interface the rest of the app expects
@@ -24,6 +40,8 @@ export class AgentSessionWrapper {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private onDestroyCallback: (() => void) | null = null;
   private _alive = true;
+  private activeRun: ActiveRunState | null = null;
+  private abortTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(public readonly inner: AgentSessionLike) {}
 
@@ -42,7 +60,7 @@ export class AgentSessionWrapper {
   start(): void {
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
       this.resetIdleTimer();
-      for (const l of this.listeners) l(event);
+      this.handleInnerEvent(event);
     });
     this.resetIdleTimer();
   }
@@ -70,15 +88,28 @@ export class AgentSessionWrapper {
 
     switch (type) {
       case "prompt": {
-        // Fire and forget — events come via subscribe
+        const run = this.startRun(command, "prompt");
         const promptImages = command.images as Array<{ type: "image"; data: string; mimeType: string }> | undefined;
-        this.inner.prompt(command.message as string, promptImages?.length ? { images: promptImages } : undefined).catch(() => {});
-        return null;
+        this.runInBackground(run, () => this.inner.prompt(command.message as string, promptImages?.length ? { images: promptImages } : undefined));
+        return { accepted: true, turnId: run.turnId };
       }
 
-      case "abort":
+      case "abort": {
+        const turnId = typeof command.turnId === "string" ? command.turnId : this.activeRun?.turnId;
+        const run = turnId && this.activeRun?.turnId === turnId ? this.activeRun : this.activeRun;
+        if (run) {
+          run.phase = "aborting";
+          run.abortRequestedAt = Date.now();
+          run.lastEventAt = run.abortRequestedAt;
+          this.emitRunEvent("run_abort_requested", run);
+        }
         await this.inner.abort();
-        return null;
+        if (run) {
+          this.emitRunEvent("run_abort_ack", run);
+          this.armAbortTimeout(run);
+        }
+        return { accepted: true, turnId: run?.turnId ?? turnId };
+      }
 
       case "get_state": {
         const model = this.inner.model;
@@ -88,6 +119,12 @@ export class AgentSessionWrapper {
           sessionFile: this.inner.sessionFile ?? "",
           isStreaming: this.inner.isStreaming,
           isCompacting: this.inner.isCompacting,
+          activeTurnId: this.activeRun?.turnId,
+          phase: this.activeRun?.phase ?? (this.inner.isStreaming ? "streaming" : null),
+          startedAt: this.activeRun?.startedAt,
+          lastEventAt: this.activeRun?.lastEventAt,
+          abortRequestedAt: this.activeRun?.abortRequestedAt,
+          activeRun: this.activeRun ? { ...this.activeRun } : null,
           autoCompactionEnabled: this.inner.autoCompactionEnabled,
           autoRetryEnabled: this.inner.autoRetryEnabled,
           model: model ? { id: model.id, provider: model.provider } : undefined,
@@ -187,15 +224,19 @@ export class AgentSessionWrapper {
       }
 
       case "steer": {
+        const run = this.activeRun ?? this.startRun(command, "steer");
         const steerImages = command.images as Array<{ type: "image"; data: string; mimeType: string }> | undefined;
-        await this.inner.steer(command.message as string, steerImages?.length ? steerImages : undefined);
-        return null;
+        if (run.commandType === "steer") this.runInBackground(run, () => this.inner.steer(command.message as string, steerImages?.length ? steerImages : undefined));
+        else await this.inner.steer(command.message as string, steerImages?.length ? steerImages : undefined);
+        return { accepted: true, turnId: run.turnId };
       }
 
       case "follow_up": {
+        const run = this.activeRun ?? this.startRun(command, "follow_up");
         const followImages = command.images as Array<{ type: "image"; data: string; mimeType: string }> | undefined;
-        await this.inner.followUp(command.message as string, followImages?.length ? followImages : undefined);
-        return null;
+        if (run.commandType === "follow_up") this.runInBackground(run, () => this.inner.followUp(command.message as string, followImages?.length ? followImages : undefined));
+        else await this.inner.followUp(command.message as string, followImages?.length ? followImages : undefined);
+        return { accepted: true, turnId: run.turnId };
       }
 
       case "get_tools": {
@@ -232,9 +273,115 @@ export class AgentSessionWrapper {
     if (!this._alive) return;
     this._alive = false;
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.abortTimer) clearTimeout(this.abortTimer);
     this.unsubscribe?.();
     this.onDestroyCallback?.();
   }
+
+  private emit(event: AgentEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  private handleInnerEvent(event: AgentEvent): void {
+    const run = this.activeRun;
+    if (run) {
+      run.lastEventAt = Date.now();
+      if (event.type === "agent_start") {
+        run.phase = "waiting_model";
+      } else if (event.type === "message_start" || event.type === "message_update") {
+        run.phase = "streaming";
+        if (!run.firstTokenAt && isAssistantEvent(event)) {
+          run.firstTokenAt = run.lastEventAt;
+          this.emitRunEvent("model_first_token", run);
+        }
+      } else if (event.type === "tool_execution_start") {
+        run.phase = "running_tools";
+      } else if (event.type === "agent_end") {
+        this.finishRun(run, event.errorMessage ? "run_error" : "run_end", typeof event.errorMessage === "string" ? event.errorMessage : undefined);
+      }
+    }
+    this.emit(run ? { ...event, turnId: run.turnId } : event);
+  }
+
+  private startRun(command: Record<string, unknown>, commandType: string): ActiveRunState {
+    if (this.activeRun && this.activeRun.phase !== "ended" && this.activeRun.phase !== "error") {
+      throw new Error(`ACTIVE_RUN_IN_PROGRESS: ${this.activeRun.turnId}`);
+    }
+    const now = Date.now();
+    const run: ActiveRunState = {
+      turnId: typeof command.turnId === "string" && command.turnId ? command.turnId : randomUUID(),
+      ownerId: typeof command.ownerId === "string" ? command.ownerId : undefined,
+      commandType,
+      phase: "accepted",
+      startedAt: now,
+      lastEventAt: now,
+    };
+    this.activeRun = run;
+    this.emitRunEvent("run_start", run);
+    run.phase = "waiting_model";
+    this.emitRunEvent("model_request_start", run);
+    return run;
+  }
+
+  private runInBackground(run: ActiveRunState, execute: () => Promise<void>): void {
+    execute()
+      .then(() => {
+        if (this.activeRun?.turnId === run.turnId) this.finishRun(run, "run_end");
+      })
+      .catch((error) => {
+        if (this.activeRun?.turnId === run.turnId) this.finishRun(run, "run_error", error instanceof Error ? error.message : String(error));
+      });
+  }
+
+  private finishRun(run: ActiveRunState, type: "run_end" | "run_error", errorMessage?: string): void {
+    if (this.abortTimer) {
+      clearTimeout(this.abortTimer);
+      this.abortTimer = null;
+    }
+    run.phase = type === "run_end" ? "ended" : "error";
+    run.lastEventAt = Date.now();
+    this.emitRunEvent(type, run, errorMessage);
+    if (this.activeRun?.turnId === run.turnId) this.activeRun = null;
+  }
+
+  private armAbortTimeout(run: ActiveRunState): void {
+    if (this.abortTimer) clearTimeout(this.abortTimer);
+    this.abortTimer = setTimeout(() => {
+      if (this.activeRun?.turnId !== run.turnId) return;
+      run.lastEventAt = Date.now();
+      this.emitRunEvent("run_abort_timeout", run, "Abort requested but the underlying model task has not ended yet");
+    }, ABORT_TIMEOUT_MS);
+    this.abortTimer.unref?.();
+  }
+
+  private emitRunEvent(type: string, run: ActiveRunState, errorMessage?: string): void {
+    const model = this.inner.model;
+    const contextUsage = this.inner.getContextUsage();
+    this.emit({
+      type,
+      turnId: run.turnId,
+      ownerId: run.ownerId,
+      sessionId: this.inner.sessionId,
+      sessionFile: this.inner.sessionFile ?? "",
+      commandType: run.commandType,
+      phase: run.phase,
+      startedAt: run.startedAt,
+      lastEventAt: run.lastEventAt,
+      abortRequestedAt: run.abortRequestedAt,
+      durationMs: Date.now() - run.startedAt,
+      model: model ? { id: model.id, provider: model.provider } : undefined,
+      contextUsage: contextUsage
+        ? { percent: contextUsage.percent, contextWindow: contextUsage.contextWindow, tokens: contextUsage.tokens }
+        : null,
+      errorCode: type === "run_abort_timeout" ? "ABORT_TIMEOUT" : type === "run_error" ? "RUN_ERROR" : undefined,
+      errorMessage,
+    });
+  }
+}
+
+function isAssistantEvent(event: AgentEvent): boolean {
+  const message = event.message as { role?: unknown } | undefined;
+  return message?.role === "assistant";
 }
 
 // ============================================================================

@@ -123,7 +123,9 @@ function getStatus() {
 function appendLog(text) {
   for (const line of text.split(/\r?\n/)) {
     if (!line) continue;
-    logs.push(`[${new Date().toLocaleTimeString()}] ${line}`);
+    const entry = `[${new Date().toLocaleTimeString()}] ${line}`;
+    logs.push(entry);
+    process.stdout.write(`${entry}\n`);
   }
   if (logs.length > 500) logs.splice(0, logs.length - 500);
 }

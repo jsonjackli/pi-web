@@ -20,9 +20,12 @@ export async function sendAgentCommand<T = unknown>(
     success?: boolean;
     data?: T;
     error?: string;
+    code?: string;
   };
   if (!res.ok || body.error) {
-    throw new Error(body.error ?? `HTTP ${res.status}`);
+    const error = new Error(body.error ?? `HTTP ${res.status}`);
+    if (body.code) (error as Error & { code?: string }).code = body.code;
+    throw error;
   }
   return body.data as T;
 }

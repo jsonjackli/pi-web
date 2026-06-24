@@ -46,6 +46,7 @@ export class PiWorkerPollingClient {
         denyPaths: config.denyPaths,
       }),
       () => syncManagedModelProxyConfig(this.serverUrl, this.config.token),
+      (label, details) => this.debug(label, details),
     );
   }
 
@@ -156,7 +157,9 @@ export class PiWorkerPollingClient {
         this.startHeartbeat();
         break;
       case "command_request":
-        await this.handleCommand(message);
+        void this.handleCommand(message).catch((error) => {
+          console.error(error instanceof Error ? error.message : String(error));
+        });
         break;
       case "worker_hello":
       case "worker_heartbeat":
@@ -174,22 +177,29 @@ export class PiWorkerPollingClient {
 
   private async handleCommand(request: BridgeCommandRequest): Promise<void> {
     const startedAt = Date.now();
-    this.debug("command_request", {
+    const requestDetails = {
       requestId: request.requestId,
       sessionId: request.sessionId,
       name: request.name,
       payload: summarizeValue(request.payload),
-    });
+    };
+    if (shouldLogCommandRequest(request)) {
+      this.debug("command_request", requestDetails);
+    }
     try {
       const data = await this.handlers.handle(request);
-      this.debug("command_response", {
+      const durationMs = Date.now() - startedAt;
+      const responseDetails = {
         requestId: request.requestId,
         sessionId: request.sessionId,
         name: request.name,
         ok: true,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         data: summarizeValue(data),
-      });
+      };
+      if (shouldLogCommandResponse(request, durationMs)) {
+        this.debug("command_response", responseDetails);
+      }
       await this.send({
         type: "command_response",
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -217,11 +227,14 @@ export class PiWorkerPollingClient {
   }
 
   private async sendAgentEvent(workerId: string, sessionId: string, event: RuntimeAgentEvent): Promise<void> {
-    this.debug("agent_event", {
-      workerId,
-      sessionId,
-      event: summarizeAgentEvent(event),
-    });
+    const eventSummary = summarizeAgentEvent(event);
+    if (shouldLogAgentEvent(eventSummary)) {
+      this.debug("agent_event", {
+        workerId,
+        sessionId,
+        event: eventSummary,
+      });
+    }
     const message = {
       type: "agent_event",
       protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -350,34 +363,166 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function summarizeAgentEvent(event: RuntimeAgentEvent): unknown {
+const PREVIEW_CHARS = 500;
+
+function shouldLogCommandRequest(request: BridgeCommandRequest): boolean {
+  return request.name === "start_session" || request.name === "send_command" || request.name === "sync_models_config";
+}
+
+function shouldLogCommandResponse(request: BridgeCommandRequest, durationMs: number): boolean {
+  return shouldLogCommandRequest(request) || durationMs >= 1000;
+}
+
+function shouldLogAgentEvent(event: Record<string, unknown>): boolean {
+  const type = event.type;
+  if (typeof type === "string" && type.startsWith("run_")) return true;
+  if (type === "model_request_start" || type === "model_first_token") return true;
+  if (type === "auto_retry_start" || type === "auto_retry_end") return true;
+  if (event.errorMessage || event.finalError) return true;
+
+  const message = event.message as { role?: unknown; content?: unknown; usage?: unknown; stopReason?: unknown } | undefined;
+  if (!message) return false;
+  if (message.role === "toolResult") return true;
+  if (message.role === "assistant" && (message.stopReason || message.usage || hasToolCallSummary(message.content))) return true;
+  return false;
+}
+
+function hasToolCallSummary(content: unknown): boolean {
+  return Array.isArray(content) && content.some((block) => {
+    return Boolean(block && typeof block === "object" && !Array.isArray(block) && (block as { type?: unknown }).type === "toolCall");
+  });
+}
+
+function summarizeAgentEvent(event: RuntimeAgentEvent): Record<string, unknown> {
+  const record = event as Record<string, unknown>;
   return {
     type: event.type,
-    keys: Object.keys(event),
+    turnId: typeof record.turnId === "string" ? record.turnId : undefined,
     messageId: typeof event.messageId === "string" ? event.messageId : undefined,
     role: typeof event.role === "string" ? event.role : undefined,
+    phase: typeof record.phase === "string" ? record.phase : undefined,
+    durationMs: typeof record.durationMs === "number" ? record.durationMs : undefined,
+    errorCode: typeof record.errorCode === "string" ? record.errorCode : undefined,
+    model: record.model && typeof record.model === "object" ? summarizeRecord(record.model as Record<string, unknown>) : undefined,
+    contextUsage: record.contextUsage && typeof record.contextUsage === "object" ? summarizeRecord(record.contextUsage as Record<string, unknown>) : undefined,
+    message: summarizeMessage(record.message),
+    attempt: typeof record.attempt === "number" ? record.attempt : undefined,
+    maxAttempts: typeof record.maxAttempts === "number" ? record.maxAttempts : undefined,
+    errorMessage: typeof record.errorMessage === "string" ? record.errorMessage : undefined,
+    finalError: typeof record.finalError === "string" ? record.finalError : undefined,
+    success: typeof record.success === "boolean" ? record.success : undefined,
   };
 }
 
 function summarizeValue(value: unknown): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === "string") return value.length > 200 ? `${value.slice(0, 200)}...` : value;
+  if (typeof value === "string") return previewString(value);
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (Array.isArray(value)) return { type: "array", length: value.length };
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
+    const command = record.command as Record<string, unknown> | undefined;
     return {
       type: "object",
       keys: Object.keys(record),
       sessionId: typeof record.sessionId === "string" ? record.sessionId : undefined,
       cwd: typeof record.cwd === "string" ? record.cwd : undefined,
+      path: typeof record.path === "string" ? record.path : undefined,
       workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : undefined,
-      commandType: typeof (record.command as { type?: unknown } | undefined)?.type === "string"
-        ? (record.command as { type: string }).type
+      command: command && typeof command === "object" ? summarizeCommand(command) : undefined,
+      commandType: typeof command?.type === "string"
+        ? command.type
         : undefined,
     };
   }
   return typeof value;
+}
+
+function summarizeCommand(command: Record<string, unknown>): unknown {
+  return {
+    type: typeof command.type === "string" ? command.type : undefined,
+    ...summarizeRecord(command),
+  };
+}
+
+function summarizeMessage(message: unknown): unknown {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return undefined;
+  const record = message as Record<string, unknown>;
+  const role = typeof record.role === "string" ? record.role : undefined;
+  return {
+    role,
+    model: typeof record.model === "string" ? record.model : undefined,
+    provider: typeof record.provider === "string" ? record.provider : undefined,
+    stopReason: typeof record.stopReason === "string" ? record.stopReason : undefined,
+    errorMessage: typeof record.errorMessage === "string" ? previewString(record.errorMessage) : undefined,
+    usage: record.usage && typeof record.usage === "object" ? summarizeRecord(record.usage as Record<string, unknown>) : undefined,
+    content: summarizeContent(record.content, role),
+  };
+}
+
+function summarizeContent(content: unknown, role?: string): unknown {
+  if (typeof content === "string") return role === "toolResult" || role === "user" ? previewString(content) : { textChars: content.length };
+  if (!Array.isArray(content)) return undefined;
+  const summarized = content
+    .map((block) => summarizeContentBlock(block, role))
+    .filter((block) => block !== undefined);
+  return summarized.length ? summarized.slice(0, 8) : undefined;
+}
+
+function summarizeContentBlock(block: unknown, role?: string): unknown {
+  if (!block || typeof block !== "object" || Array.isArray(block)) return summarizeValue(block);
+  const record = block as Record<string, unknown>;
+  const blockType = typeof record.type === "string" ? record.type : undefined;
+  if (blockType === "text") {
+    if (role === "toolResult" || role === "user") {
+      return { type: "text", text: typeof record.text === "string" ? previewString(record.text) : undefined };
+    }
+    return typeof record.text === "string" ? { type: "text", chars: record.text.length } : undefined;
+  }
+  if (blockType === "thinking") {
+    return { type: "thinking", chars: typeof record.thinking === "string" ? record.thinking.length : undefined };
+  }
+  if (blockType === "toolCall") {
+    const input = record.input ?? record.arguments;
+    return {
+      type: "toolCall",
+      toolCallId: typeof record.toolCallId === "string" ? record.toolCallId : (typeof record.id === "string" ? record.id : undefined),
+      toolName: typeof record.toolName === "string" ? record.toolName : (typeof record.name === "string" ? record.name : undefined),
+      input: input && typeof input === "object" && !Array.isArray(input) ? summarizeRecord(input as Record<string, unknown>) : summarizeValue(input),
+    };
+  }
+  if (blockType === "image") {
+    return { type: "image" };
+  }
+  return {
+    type: blockType,
+    ...summarizeRecord(record),
+  };
+}
+
+function summarizeRecord(record: Record<string, unknown>): Record<string, unknown> {
+  const summary: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record).slice(0, 16)) {
+    if (key === "type") continue;
+    if (isSensitiveKey(key)) {
+      summary[key] = "[redacted]";
+      continue;
+    }
+    if (typeof value === "string") summary[key] = previewString(value);
+    else if (typeof value === "number" || typeof value === "boolean" || value === null) summary[key] = value;
+    else if (Array.isArray(value)) summary[key] = { type: "array", length: value.length };
+    else if (value && typeof value === "object") summary[key] = { type: "object", keys: Object.keys(value as Record<string, unknown>) };
+    else summary[key] = value;
+  }
+  return summary;
+}
+
+function previewString(value: string): string {
+  return value.length > PREVIEW_CHARS ? `${value.slice(0, PREVIEW_CHARS)}...` : value;
+}
+
+function isSensitiveKey(key: string): boolean {
+  return /api[-_]?key|token|secret|authorization|password/i.test(key);
 }
 
 function safeJson(value: unknown): string {

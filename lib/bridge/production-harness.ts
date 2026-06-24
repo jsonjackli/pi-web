@@ -13,6 +13,9 @@ export interface BridgeProductionHarnessResult {
   deniedApprovalDelivered: boolean;
   disconnectRejectedPrompt: boolean;
   abortReachedWorker: boolean;
+  abortBypassedBlockedPrompt: boolean;
+  readCommandBypassedBlockedPrompt: boolean;
+  commandTimeoutClassified: boolean;
   multiWorkerRouted: boolean;
   auditCount: number;
 }
@@ -64,6 +67,15 @@ export async function runBridgeProductionHarness(): Promise<BridgeProductionHarn
                 requestId: message.requestId,
                 ok: true,
                 data: null,
+              });
+            }
+            if (command?.type === "get_tools") {
+              broker.receiveMessage({
+                type: "command_response",
+                protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                requestId: message.requestId,
+                ok: true,
+                data: [],
               });
             }
           }
@@ -145,6 +157,69 @@ export async function runBridgeProductionHarness(): Promise<BridgeProductionHarn
     await abortPromise;
     const abortReachedWorker = Boolean(abortRequest);
 
+    const blockedPrompt = broker.sendCommand({
+      sessionId: "session-b",
+      name: "send_command",
+      payload: { command: { type: "prompt", message: "blocked" } },
+      timeoutMs: 5_000,
+    });
+    const blockedPromptRequest = await waitForValue(() => sent[workerB.workerId].find((message): message is BridgeCommandRequest => {
+      if (message.type !== "command_request" || message.name !== "send_command") return false;
+      return (message.payload?.command as { type?: string; message?: string } | undefined)?.message === "blocked";
+    }), 1000);
+    const bypassAbort = broker.sendCommand({
+      sessionId: "session-b",
+      name: "send_command",
+      payload: { command: { type: "abort" } },
+    });
+    const bypassAbortRequest = await waitForValue(() => {
+      const aborts = sent[workerB.workerId].filter((message): message is BridgeCommandRequest => {
+        if (message.type !== "command_request" || message.name !== "send_command") return false;
+        return (message.payload?.command as { type?: string } | undefined)?.type === "abort";
+      });
+      return aborts.at(-1);
+    }, 1000);
+    broker.receiveMessage({
+      type: "command_response",
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      requestId: bypassAbortRequest.requestId,
+      ok: true,
+      data: null,
+    });
+    await bypassAbort;
+    const abortBypassedBlockedPrompt = true;
+    const readWhileBlocked = broker.sendCommand({
+      sessionId: "session-b",
+      name: "send_command",
+      payload: { command: { type: "get_tools" } },
+    });
+    const readWhileBlockedRequest = await waitForValue(() => {
+      return sent[workerB.workerId].find((message): message is BridgeCommandRequest => {
+        if (message.type !== "command_request" || message.name !== "send_command") return false;
+        return (message.payload?.command as { type?: string } | undefined)?.type === "get_tools";
+      });
+    }, 1000);
+    const readWhileBlockedResult = await readWhileBlocked;
+    const readCommandBypassedBlockedPrompt = Array.isArray(readWhileBlockedResult) && Boolean(readWhileBlockedRequest);
+    const timeoutResult = broker.sendCommand({
+      workerId: workerB.workerId,
+      name: "read_file",
+      payload: { path: "/tmp/no-response" },
+      timeoutMs: 50,
+    });
+    const commandTimeoutClassified = await timeoutResult.then(
+      () => false,
+      (error) => (error as { code?: unknown }).code === "BRIDGE_COMMAND_TIMEOUT" || /BRIDGE_COMMAND_TIMEOUT/.test(String(error)),
+    );
+    broker.receiveMessage({
+      type: "command_response",
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      requestId: blockedPromptRequest.requestId,
+      ok: true,
+      data: null,
+    });
+    await blockedPrompt;
+
     const workerC = registerFakeWorker("c", "session-c");
     await waitFor(() => Boolean(broker.sessions.get("session-c")), 1000);
     broker.sessions.bind({ sessionId: "session-b", workerId: workerB.workerId });
@@ -166,6 +241,9 @@ export async function runBridgeProductionHarness(): Promise<BridgeProductionHarn
       deniedApprovalDelivered,
       disconnectRejectedPrompt,
       abortReachedWorker,
+      abortBypassedBlockedPrompt,
+      readCommandBypassedBlockedPrompt,
+      commandTimeoutClassified,
       multiWorkerRouted,
       auditCount,
     };
@@ -197,4 +275,14 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
     if (Date.now() - startedAt > timeoutMs) throw new Error("Timed out waiting for condition");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+async function waitForValue<T>(getValue: () => T | undefined, timeoutMs: number): Promise<T> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const value = getValue();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("Timed out waiting for value");
 }

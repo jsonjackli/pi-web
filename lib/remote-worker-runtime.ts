@@ -223,7 +223,6 @@ export class RemoteWorkerRuntime implements AgentRuntime {
 function getCommandIdempotencyKey(command: Record<string, unknown>): string | undefined {
   if (typeof command.idempotencyKey === "string" && command.idempotencyKey) return command.idempotencyKey;
   if (typeof command.type !== "string") return undefined;
-  if (command.type === "abort") return "abort";
   if (command.type === "get_state") return "get_state";
   return undefined;
 }

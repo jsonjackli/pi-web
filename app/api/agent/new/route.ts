@@ -55,7 +55,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ success: true, sessionId: realSessionId, data: result });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json(errorResponse(error), { status: 500 });
   }
 }
 
@@ -68,4 +68,15 @@ function findRemoteWorkspace(cwd: string): { workerId: string; workspaceId: stri
     }
   }
   return null;
+}
+
+function errorResponse(error: unknown): { error: string; code?: string; details?: unknown } {
+  const record = error as { code?: unknown; details?: unknown; message?: unknown };
+  const code = typeof record.code === "string" ? record.code : undefined;
+  const message = typeof record.message === "string" ? record.message : String(error);
+  return {
+    error: code ? `${code}: ${message.replace(new RegExp(`^${code}:\\s*`), "")}` : message,
+    ...(code ? { code } : {}),
+    ...(record.details ? { details: record.details } : {}),
+  };
 }
